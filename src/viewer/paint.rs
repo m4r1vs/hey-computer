@@ -16,9 +16,6 @@ pub struct Pose {
     pub body: Option<gsk::RoundedRect>,
     /// A face that is carried goes behind the bar, not in front of it.
     pub behind: bool,
-    /// The edge that the face looks over is so far below where the bar was told
-    /// it is, because that edge moves.
-    pub shift: f64,
 }
 
 pub fn rgba(color: Rgba) -> gdk::RGBA {
@@ -73,21 +70,15 @@ pub fn walls(walls: &Walls) -> gsk::RoundedRect {
 /// A bar with its wave and its face, from back to front.
 pub fn bar(snapshot: &gtk4::Snapshot, picture: &Picture, pose: &Pose) {
     let outline = pose.body.unwrap_or_else(|| walls(&picture.walls));
-    let seen = |snapshot: &gtk4::Snapshot| {
-        snapshot.save();
-        snapshot.translate(&graphene::Point::new(0.0, pose.shift as f32));
-        face_of(snapshot, picture);
-        snapshot.restore();
-    };
     if pose.behind {
-        seen(snapshot);
+        face_of(snapshot, picture);
     }
     snapshot.push_rounded_clip(&outline);
     snapshot.append_color(&rgba(picture.bar), outline.bounds());
     snapshot.pop();
     fill(snapshot, &picture.drops, picture.drop);
     if !pose.behind {
-        seen(snapshot);
+        face_of(snapshot, picture);
     }
     snapshot.push_rounded_clip(&outline);
     fill(snapshot, &picture.wave, picture.tone);

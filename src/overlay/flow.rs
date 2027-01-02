@@ -31,7 +31,7 @@ use super::sounds::{Sound, Sounds};
 use super::stage::{Moment, Parts, Stage, role};
 use crate::config::Config;
 use crate::copy;
-use crate::look::bar::{Phase as FacePhase, State, Tones};
+use crate::look::bar::{State, Tones};
 use crate::look::motion::{SPEED, sped_up};
 use crate::menus::context::{self, Context, Places};
 use crate::menus::daemon::Daemon;
@@ -59,8 +59,6 @@ const TAP: Duration = Duration::from_millis(300);
 const WORD_MS: u32 = 1600;
 /// How long a question waits for the files that it is about.
 const PATIENCE: Duration = Duration::from_secs(2);
-/// The answer never waits longer for the face.
-const FACE_MS: u32 = sped_up(420);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum At {
@@ -147,8 +145,6 @@ pub struct Flow {
     began: Cell<Instant>,
     clock: RefCell<Option<glib::SourceId>>,
     step: RefCell<String>,
-    /// The answer waits for the face.
-    opens: Cell<bool>,
     tier: Cell<usize>,
     /// The size of what is typed changes without a glide.
     colors: Cell<u64>,
@@ -226,7 +222,6 @@ impl Flow {
             began: Cell::new(Instant::now()),
             clock: RefCell::default(),
             step: RefCell::default(),
-            opens: Cell::new(false),
             tier: Cell::new(0),
             colors: Cell::new(u64::MAX),
         });
@@ -283,11 +278,6 @@ impl Flow {
         self.answer.copy.connect_clicked(move |_| copy());
         let open = with(Self::open_in_app);
         self.answer.open.connect_clicked(move |_| open());
-        self.field.bar.connect_out(with(|flow| {
-            if flow.opens.take() {
-                flow.stage.open_sheet();
-            }
-        }));
         self.field.bar.follow(&self.stage);
         let keys = gtk4::EventControllerKey::new();
         keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
@@ -408,7 +398,6 @@ impl Flow {
 
     fn leave_turn(&self) {
         self.round.set(self.round.get() + 1);
-        self.opens.set(false);
         let waiting = self
             .waiting
             .take()
@@ -1368,8 +1357,7 @@ impl Flow {
         if sent.is_some() {
             self.take_words_back(sent);
         }
-        // It often has just begun to dive
-        self.rise(sped_up(1200));
+        self.stage.open_sheet();
     }
 
     // ---- The answer ----------------------------------------------------------
@@ -1460,25 +1448,9 @@ impl Flow {
 
     /// The answer, as soon as there is something to read.
     fn show_answer(self: &Rc<Self>) {
-        if self.answer.has_text() && !self.stage.has_sheet() && !self.opens.get() {
-            self.rise(FACE_MS);
-        }
-    }
-
-    /// The panel rises under the face, which comes out of the wave first, but waits for it no longer
-    /// than `patience`.
-    fn rise(self: &Rc<Self>, patience: u32) {
-        if self.field.bar.phase() == FacePhase::Seat {
+        if self.answer.has_text() && !self.stage.has_sheet() {
             self.stage.open_sheet();
-            return;
         }
-        self.opens.set(true);
-        let flow = Rc::clone(self);
-        self.stage.after(patience, move || {
-            if flow.opens.take() {
-                flow.stage.open_sheet();
-            }
-        });
     }
 
     fn draw(self: &Rc<Self>) {

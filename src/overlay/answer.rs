@@ -71,20 +71,6 @@ impl Answer {
             .vexpand(true)
             .child(&column)
             .build();
-        // There is more below
-        let more = gtk4::Box::builder()
-            .valign(gtk4::Align::End)
-            .can_target(false)
-            .css_classes(["hc-fade-bottom"])
-            .visible(false)
-            .build();
-        let view = gtk4::Overlay::builder().child(&scroll).build();
-        view.add_overlay(&more);
-        let look = move |place: &gtk4::Adjustment| {
-            more.set_visible(place.value() + place.page_size() < place.upper() - 1.0);
-        };
-        scroll.vadjustment().connect_value_changed(look.clone());
-        scroll.vadjustment().connect_changed(look);
         let words = &copy::shared().action;
         let (copy, open) = (
             chip(&words.copy, "Alt+C"),
@@ -93,13 +79,15 @@ impl Answer {
         let foot = gtk4::Box::builder()
             .spacing(8)
             .halign(gtk4::Align::End)
-            .css_classes([SCOPE, "footer", "hc-ask-foot"])
+            .valign(gtk4::Align::End)
+            .css_classes([SCOPE, "hc-ask-foot"])
             .build();
         foot.append(&copy);
         foot.append(&open);
+        let view = gtk4::Overlay::builder().child(&scroll).build();
+        view.add_overlay(&foot);
         let panel = theme::panel();
         panel.append(&view);
-        panel.append(&foot);
         let ui = ViewerUiState {
             view_mode: ViewMode::Thread,
             thread: nothing(),

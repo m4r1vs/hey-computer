@@ -44,7 +44,6 @@ mod imp {
         pub given: Cell<[f64; 2]>,
         pub pose: Cell<Pose>,
         pub on_give: RefCell<Vec<OnGive>>,
-        pub on_out: RefCell<Vec<Box<dyn Fn()>>>,
     }
 
     #[glib::object_subclass]
@@ -151,18 +150,10 @@ impl WaveBar {
     /// Calls those who asked for it, when the bar is not borrowed any more.
     fn tell(&self) {
         let imp = self.imp();
-        let (given, out) = {
-            let mut bar = self.bar().borrow_mut();
-            (bar.given(), bar.take_out())
-        };
+        let given = self.bar().borrow().given();
         if imp.given.replace(given) != given {
             for then in imp.on_give.borrow().iter() {
                 then(given);
-            }
-        }
-        if out {
-            for then in imp.on_out.borrow().iter() {
-                then();
             }
         }
     }
@@ -203,12 +194,6 @@ impl WaveBar {
         self.change(|bar| bar.set_look(state, look));
     }
 
-    /// The edge that the face looks over is so many pixels above the bar, and
-    /// will be at `goal`: that of a sheet that rises from it.
-    pub fn set_line(&self, above: f64, goal: f64) {
-        self.change(|bar| bar.set_line(above, goal));
-    }
-
     /// Something else moves the face, or `None` leaves it to the bar again.
     pub fn carry(&self, carried: Option<Carried>) {
         self.change(|bar| bar.carry(carried));
@@ -233,12 +218,6 @@ impl WaveBar {
     /// How far each wall has given way, whenever that changes.
     pub fn connect_give(&self, then: impl Fn([f64; 2]) + 'static) {
         self.imp().on_give.borrow_mut().push(Box::new(then));
-    }
-
-    /// The face has left the wave and all of it is above the edge: the moment to
-    /// let a sheet rise. Tell it before where the edge will be.
-    pub fn connect_out(&self, then: impl Fn() + 'static) {
-        self.imp().on_out.borrow_mut().push(Box::new(then));
     }
 
     /// The face looks at the pointer while that is on `area`, and can be poked

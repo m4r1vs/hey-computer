@@ -241,7 +241,7 @@ impl Parts {
 /// What somebody waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Moment {
-    /// The face sits on its edge.
+    /// The face sits on the field.
     Seated,
     /// The words of the request are in the field again.
     Back,
@@ -273,8 +273,6 @@ mod imp {
         pub(super) sheet: Cell<bool>,
         /// How high the answer is laid out, whatever is seen of it.
         pub(super) laid: Cell<f64>,
-        /// The edge that the wave knows.
-        pub(super) told: Cell<f64>,
         pub(super) waits: RefCell<Vec<(Moment, Then)>>,
         pub(super) run: Cell<u64>,
         pub(super) clock: Cell<bool>,
@@ -473,7 +471,6 @@ impl Stage {
             motion.out.jump([out]);
             go(&mut motion.out, 1.0);
         });
-        self.hang(0.0);
     }
 
     /// The key is up, or the words are thrown away.
@@ -806,12 +803,6 @@ impl Stage {
         }
     }
 
-    /// The edge that the face looks over is so far above the field.
-    fn hang(&self, above: f64) {
-        self.imp().told.set(above);
-        self.parts().bar.set_line(above, above);
-    }
-
     fn place(&self) {
         let imp = self.imp();
         if self.width() == 0 {
@@ -828,17 +819,6 @@ impl Stage {
         let settled = part >= 1.0;
         let corner = [left, field];
 
-        // The face looks over the edge of the answer, which often stands still while the field goes down.
-        // When it dives, its goal is in the field
-        let above = (motion.open.now() + GAP).max(0.0);
-        let follows = match parts.bar.phase() {
-            Phase::Seat => !motion.open.moving(),
-            Phase::Dive | Phase::Under => true,
-            Phase::Rise => false,
-        };
-        if follows && (above - imp.told.get()).abs() > 0.02 {
-            self.hang(above);
-        }
         if imp.rides.get() {
             parts.bar.carry(Some(self.carried(motion, body, corner)));
         }
@@ -850,7 +830,6 @@ impl Stage {
                 (!settled || motion.flow.moving()).then(|| body.outline(corner))
             },
             behind: imp.behind.get(),
-            shift: imp.told.get() - above,
         });
 
         let put = |child: &gtk4::Widget, x: f64, y: f64, wide: f64, high: f64, scale: f64| {
@@ -962,14 +941,12 @@ impl Stage {
                 [x, y, wide, high].map(|value| value.round() as i32)
             };
             pieces.push(whole(body.x, body.y, body.wide, body.high));
-            let mut edge = body.y;
             if motion.open.now() > 0.5 {
-                edge = self.top();
-                pieces.push(whole(self.left(), edge, WIDE, motion.open.now()));
+                pieces.push(whole(self.left(), self.top(), WIDE, motion.open.now()));
             }
             // The face can be poked
             let (x, high) = (self.left() + SEAT - FACE / 2.0, FACE * (0.5 + SUNK));
-            pieces.push(whole(x, edge - high, FACE, high));
+            pieces.push(whole(x, body.y - high, FACE, high));
         }
         if *imp.region.borrow() == pieces {
             return;

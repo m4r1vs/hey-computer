@@ -198,7 +198,7 @@ struct Place {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Until {
-    /// The edge that it looks over.
+    /// The upper edge of the bar, which it looks over.
     Edge,
     /// The surface that it dives through.
     Surface,
@@ -224,9 +224,6 @@ pub struct Bar {
     drops: Vec<Drop>,
     chance: Chance,
 
-    /// Under the edge lies the upper edge of the bar, or of a sheet above it:
-    /// where it is now, and where it will be. Up is less.
-    line: [f64; 2],
     phase: Phase,
     began: f64,
     flight: Option<Flight>,
@@ -236,7 +233,6 @@ pub struct Bar {
     squash: Spring,
     place: Place,
     carried: Option<Carried>,
-    left_wave: bool,
     /// Nobody has this window in front of them.
     away: bool,
     later: Option<(f64, Later)>,
@@ -270,7 +266,6 @@ impl Bar {
             tint: Tween::new([0.0], standard),
             drops: Vec::new(),
             chance: Chance::new(seed),
-            line: [0.0; 2],
             phase: Phase::Seat,
             began: 0.0,
             flight: None,
@@ -286,7 +281,6 @@ impl Bar {
                 until: Until::Edge,
             },
             carried: None,
-            left_wave: false,
             away: false,
             later: None,
             still_due: None,
@@ -425,13 +419,6 @@ impl Bar {
         self.still_due = (!self.works() && !self.reduced).then(|| self.clock.now() + after);
     }
 
-    /// The edge that the face looks over is so many pixels above the bar, and
-    /// will be at `goal`: the upper edge of a sheet, for example.
-    pub fn set_line(&mut self, above: f64, goal: f64) {
-        self.line = [-above, -goal];
-        self.settle();
-    }
-
     /// Somebody else moves the face from now on, or `None` gives it back to its
     /// seat. Call [`Bar::land`] with it when it comes with some speed.
     pub fn carry(&mut self, carried: Option<Carried>) {
@@ -446,12 +433,6 @@ impl Bar {
         self.hop.set_off([above], [bounce], self.reduced);
         self.squash.kick([-2.4], self.reduced);
         self.enter(Phase::Seat);
-    }
-
-    /// Whether the face has left the wave and all of it is above the edge: the
-    /// moment to let a sheet rise under it. Says so once.
-    pub fn take_out(&mut self) -> bool {
-        std::mem::take(&mut self.left_wave)
     }
 
     /// How far each wall has given way now. What stands at a wall goes along.
@@ -549,7 +530,7 @@ impl Bar {
     }
 
     fn seat_y(&self) -> f64 {
-        self.line[0] - SEAT * self.shape.face
+        -SEAT * self.shape.face
     }
 
     /// Where it goes into the wave and comes out of it.
@@ -651,7 +632,7 @@ impl Bar {
         let x = lerp(self.shape.seat, self.entry(), part);
         // It comes up from behind the edge and goes down in front of it: the
         // change is made while all of it is above
-        flight.clear |= y + size * ABOVE < self.line[0];
+        flight.clear |= y + size * ABOVE < 0.0;
         self.flight = Some(flight);
         if !self.wet && y + size * WET >= self.surface_at(x) {
             self.wet = true;
@@ -683,7 +664,7 @@ impl Bar {
     fn rise(&mut self, t: f64, seat: Place) -> Place {
         let look = &data::face().jump;
         let size = self.shape.face;
-        let to = self.line[1] - SEAT * size;
+        let to = self.seat_y();
         let mut flight = self.flight.unwrap_or_else(|| {
             let from = self.deep();
             let top = to.min(from) - look.clear;
@@ -705,10 +686,7 @@ impl Bar {
             flight.out = true;
             self.splash(x, &data::turn().splash.out);
         }
-        if !flight.clear && y + size * ABOVE < self.line[0] {
-            flight.clear = true;
-            self.left_wave = true;
-        }
+        flight.clear |= y + size * ABOVE < 0.0;
         self.flight = Some(flight);
         let speed = flight.speed + look.gravity * s;
         let place = Place {
@@ -986,7 +964,7 @@ impl Bar {
                     until,
                 } = self.place;
                 let until = match until {
-                    Until::Edge => self.line[0],
+                    Until::Edge => 0.0,
                     Until::Surface => self.shape.height,
                     Until::Nothing => return None,
                 };

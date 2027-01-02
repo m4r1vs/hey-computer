@@ -160,8 +160,6 @@ fn it_ends_the_jump_it_is_in_before_it_turns_round() {
     }
     use Phase::{Dive, Rise, Seat, Under};
     assert_eq!(seen, [Dive, Under, Rise, Seat]);
-    assert!(bar.take_out());
-    assert!(!bar.take_out());
 }
 
 #[test]
