@@ -68,10 +68,10 @@ pub struct Phase {
 
 pub fn job(phase: Phase, has_text: bool) -> Job {
     match (phase.asked, phase.working, has_text) {
-        (true, _, true) => Job::Answer,
+        (true, _, _) => Job::Answer,
         (false, true, true) => Job::Queue,
         (false, true, false) => Job::Stop,
-        (true, _, false) | (false, false, _) => Job::Send,
+        (false, false, _) => Job::Send,
     }
 }
 
@@ -509,8 +509,7 @@ impl ComposerWidgets {
         if !blank || phase.working {
             self.ended.set(State::Rest);
         }
-        self.wave
-            .set_state(state(phase, !blank, self.ended.get()));
+        self.wave.set_state(state(phase, !blank, self.ended.get()));
     }
 
     fn show_chips(&self) {
@@ -636,7 +635,7 @@ mod tests {
             (REST, Job::Send, Job::Send),
             (WORK, Job::Stop, Job::Queue),
             (WORDS, Job::Stop, Job::Queue),
-            (ASKED, Job::Send, Job::Answer),
+            (ASKED, Job::Answer, Job::Answer),
         ] {
             assert_eq!(job(phase, false), empty, "{phase:?}");
             assert_eq!(job(phase, true), typed, "{phase:?}");

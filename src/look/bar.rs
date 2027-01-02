@@ -89,12 +89,13 @@ pub struct Tones {
 
 impl Tones {
     /// On `surface-container-highest`, as the composer of a conversation.
-    /// `role` gives the color of a Material role by its name.
+    /// `role` gives the color of a Material role by its name. Its wave has one color:
+    /// only how it moves says that Computer works.
     pub fn neutral(role: impl Fn(&str) -> Rgba) -> Self {
         Self {
             bar: role("surface-container-highest"),
-            rest: role("surface-container-high"),
-            work: role("primary-container"),
+            rest: role("surface-container"),
+            work: role("surface-container"),
             body: role("primary-container"),
             eyes: role("on-primary-container"),
         }
