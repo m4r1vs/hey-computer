@@ -830,10 +830,15 @@ impl Stage {
         let settled = part >= 1.0;
         let corner = [left, field];
 
-        // The face looks over the edge of the answer, which often stands still while the field goes down
+        // The face looks over the edge of the answer, which often stands still while the field goes down.
+        // When it dives, its goal is in the field
         let above = (motion.open.now() + GAP).max(0.0);
-        let jumps = matches!(parts.bar.phase(), Phase::Dive | Phase::Rise);
-        if !motion.open.moving() && !jumps && (above - imp.told.get()).abs() > 0.02 {
+        let follows = match parts.bar.phase() {
+            Phase::Seat => !motion.open.moving(),
+            Phase::Dive | Phase::Under => true,
+            Phase::Rise => false,
+        };
+        if follows && (above - imp.told.get()).abs() > 0.02 {
             self.hang(above);
         }
         if imp.rides.get() {
