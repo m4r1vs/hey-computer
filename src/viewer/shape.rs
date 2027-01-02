@@ -260,36 +260,26 @@ pub fn running_mark(size: i32) -> gtk4::Widget {
     blob.upcast()
 }
 
-fn signed(form: Form, size: i32, sign: &str, class: &str, says: &str) -> gtk4::Widget {
+/// The mark of a conversation that waits for its reader.
+pub fn question_mark(size: i32) -> gtk4::Widget {
     let mark = gtk4::Overlay::builder()
         .halign(gtk4::Align::Center)
         .valign(gtk4::Align::Center)
-        .css_classes([class])
+        .css_classes(["hc-mark-question"])
+        .child(&Blob::new(COOKIE9, size, size))
         .build();
-    mark.set_child(Some(&Blob::new(form, size, size)));
     mark.add_overlay(
         &gtk4::Label::builder()
-            .label(sign)
+            .label("?")
             .halign(gtk4::Align::Center)
             .valign(gtk4::Align::Center)
             .can_target(false)
             .css_classes(["hc-mark-sign"])
             .build(),
     );
+    let says = &copy::shared().turn.needs_input;
     mark.update_property(&[gtk4::accessible::Property::Label(says)]);
     mark.upcast()
-}
-
-/// The mark of a conversation that waits for its reader.
-pub fn question_mark(size: i32) -> gtk4::Widget {
-    let says = &copy::shared().turn.needs_input;
-    signed(COOKIE9, size, "?", "hc-mark-question", says)
-}
-
-/// An answer that did not work.
-pub fn failed_mark(size: i32) -> gtk4::Widget {
-    let says = &copy::shared().turn.failed;
-    signed(Form::Circle, size, "!", "hc-mark-failed", says)
 }
 
 /// The mark of a conversation that waits until there is room for it.

@@ -19,7 +19,7 @@ use super::loader::{FeedProblem, HistoryEntry, ViewerActiveThread, ViewerHistory
 use super::markdown_view::clear_box;
 use super::motion::{self, Spring, lerp};
 use super::shape;
-use super::views::{ClampBin, build_yes_no};
+use super::views::{ClampBin, build_yes_no, question_classes};
 
 /* --------------------------------------------------------------------------
 What a list shows
@@ -223,7 +223,7 @@ impl Rows {
     fn new(callbacks: RowCallbacks) -> Self {
         let root = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
-            .spacing(4)
+            .spacing(2)
             .build();
         Self(Rc::new(RowsInner {
             root,
@@ -288,8 +288,13 @@ impl Rows {
                         .build(),
                 ),
                 Item::Entry(entry) => {
-                    let first = i == 0 || matches!(items[i - 1], Item::Head(_));
-                    let last = !matches!(items.get(i + 1), Some(Item::Entry(_)));
+                    // What asks is a card of its own between the others
+                    let asks = |entry: &Entry| entry.mark == Mark::Question;
+                    let beside = |item: Option<&Item>| {
+                        !asks(entry) && matches!(item, Some(Item::Entry(other)) if !asks(other))
+                    };
+                    let first = i == 0 || !beside(items.get(i - 1));
+                    let last = !beside(items.get(i + 1));
                     let row = self.row(entry, first, last);
                     inner.root.append(&row.widget);
                     shown.push(row);
@@ -303,16 +308,17 @@ impl Rows {
         let asks = entry.mark == Mark::Question;
         let line_box = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Horizontal)
-            .spacing(14)
+            .spacing(12)
             .build();
         let mark = match entry.mark {
-            Mark::Question => Some(shape::question_mark(32)),
-            Mark::Running => Some(shape::running_mark(28)),
+            Mark::Question => Some(shape::question_mark(42)),
+            Mark::Running => Some(shape::running_mark(32)),
             Mark::Queued => Some(shape::queued_mark()),
             Mark::Failed | Mark::Done => None,
         };
+        let done = mark.is_none();
         if let Some(mark) = mark {
-            let seat = gtk4::Box::builder().width_request(36).build();
+            let seat = gtk4::Box::builder().width_request(40).build();
             // Only the box may say that it wants no more room than that
             mark.set_hexpand(true);
             seat.append(&mark);
@@ -321,54 +327,59 @@ impl Rows {
         }
         let words = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
-            .spacing(1)
             .hexpand(true)
             .valign(gtk4::Align::Center)
             .build();
-        let title = gtk4::Label::builder()
-            .label(&entry.title)
-            .xalign(0.0)
-            .ellipsize(pango::EllipsizeMode::End)
-            .css_classes(["hc-row-title"])
+        let top = gtk4::Box::builder().spacing(12).build();
+        top.append(
+            &gtk4::Label::builder()
+                .label(&entry.title)
+                .xalign(0.0)
+                .hexpand(true)
+                .valign(gtk4::Align::BaselineFill)
+                .ellipsize(pango::EllipsizeMode::End)
+                .css_classes(["hc-row-title"])
+                .build(),
+        );
+        let time = gtk4::Label::builder()
+            .label(&entry.time)
+            .valign(gtk4::Align::BaselineFill)
+            .css_classes(["hc-row-time"])
             .build();
-        words.append(&title);
+        top.append(&time);
+        words.append(&top);
         let second = if asks {
             copy::shared().turn.needs_input.as_str()
         } else {
             entry.line.as_str()
         };
-        if !second.is_empty() {
-            let line = gtk4::Box::builder()
-                .spacing(6)
-                .css_classes(["hc-row-line"])
-                .build();
-            if entry.mark == Mark::Failed {
-                line.add_css_class("hc-row-failed");
-                line.append(&gtk4::Label::new(Some("!")));
-            }
+        let line = gtk4::Box::builder()
+            .spacing(4)
+            .css_classes(["hc-row-line"])
+            .build();
+        if entry.mark == Mark::Failed {
+            line.add_css_class("hc-row-failed");
+            line.append(&gtk4::Label::new(Some("!")));
+        }
+        line.append(
+            &gtk4::Label::builder()
+                .label(second)
+                .xalign(0.0)
+                .hexpand(true)
+                .ellipsize(pango::EllipsizeMode::End)
+                .build(),
+        );
+        if entry.unseen {
             line.append(
-                &gtk4::Label::builder()
-                    .label(second)
-                    .xalign(0.0)
-                    .ellipsize(pango::EllipsizeMode::End)
+                &gtk4::Box::builder()
+                    .valign(gtk4::Align::Center)
+                    .css_classes(["hc-unseen-dot"])
+                    .tooltip_text(&copy::shared().list.unseen)
                     .build(),
             );
-            words.append(&line);
         }
+        words.append(&line);
         line_box.append(&words);
-        let time = gtk4::Label::builder()
-            .label(&entry.time)
-            .css_classes(["hc-row-time"])
-            .build();
-        line_box.append(&time);
-        if entry.unseen {
-            let dot = gtk4::Box::builder()
-                .valign(gtk4::Align::Center)
-                .css_classes(["hc-unseen-dot"])
-                .tooltip_text(&copy::shared().list.unseen)
-                .build();
-            line_box.append(&dot);
-        }
 
         let content = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
@@ -383,7 +394,7 @@ impl Rows {
                     .xalign(0.0)
                     .wrap(true)
                     .wrap_mode(pango::WrapMode::WordChar)
-                    .css_classes(["hc-row-question"])
+                    .css_classes(question_classes("hc-row-question", &entry.line))
                     .build(),
             );
             if entry.yes_no {
@@ -406,6 +417,7 @@ impl Rows {
             (first, "hc-row-first"),
             (last, "hc-row-last"),
             (asks, "hc-row-asks"),
+            (done, "hc-row-done"),
             (entry.unseen, "hc-row-unseen"),
         ] {
             if wanted {

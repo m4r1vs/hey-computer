@@ -1060,6 +1060,8 @@ fn build_button(
         Tone::Bad => btn.add_css_class("hc-danger"),
         Tone::Good => btn.add_css_class("hc-success"),
         Tone::Warn => btn.add_css_class("hc-accent"),
+        // Words alone are how a link looks in a card
+        Tone::Neutral if matches!(action, Some(Action::Url { .. })) => btn.add_css_class("hc-link"),
         Tone::Neutral => {}
     }
 
