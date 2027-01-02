@@ -9,8 +9,8 @@
 //! - **Spoken words go where the user looks** ([`Destination`]): a question is answered, the app's
 //!   window with the focus goes on, and everything else is new. The places are asked when the key goes
 //!   down, because the field takes the focus away.
-//! - **Space in the empty field is that key too**, where the button offers to dictate. What is said with
-//!   it is for the conversation here, like what is typed.
+//! - **The button and Space in the empty field are keys of the field.** What is said with them is for the
+//!   conversation here, like what is typed.
 //! - **Who speaks gets a spoken answer.** It is read from the stream, so the stream stays until the end.
 
 use std::cell::{Cell, RefCell};
@@ -84,8 +84,8 @@ enum At {
 struct Listening {
     from: At,
     draft: String,
-    /// It is Space that is held.
-    by_space: bool,
+    /// It began in the field, with Space or the button, and not with the key that works everywhere.
+    here: bool,
 }
 
 /// What was typed while an answer came. It is asked already, and its own answer is next.
@@ -132,8 +132,8 @@ pub struct Flow {
     hears: Cell<bool>,
     hold: Cell<u64>,
     pressed: Cell<Instant>,
-    /// Space is down, and the microphone is on for it.
-    space: Cell<bool>,
+    /// The next hold is one that began in the field.
+    here: Cell<bool>,
     listening: RefCell<Option<Listening>>,
     /// The words that came while the key was down.
     heard: Cell<bool>,
@@ -218,7 +218,7 @@ impl Flow {
             hears: Cell::new(false),
             hold: Cell::new(0),
             pressed: Cell::new(Instant::now()),
-            space: Cell::new(false),
+            here: Cell::new(false),
             listening: RefCell::default(),
             heard: Cell::new(false),
             app: RefCell::default(),
@@ -314,7 +314,7 @@ impl Flow {
         keys.connect_key_released(move |_, key, _, _| {
             if let Some(flow) = weak.upgrade()
                 && key == gdk::Key::space
-                && flow.space.take()
+                && flow.is_held_here()
             {
                 feed::press("stop");
             }
@@ -494,6 +494,7 @@ impl Flow {
         if matches!(self.at.get(), At::Writing | At::Handing) {
             return;
         }
+        let here = self.here.take();
         self.hold.set(id);
         self.pressed.set(Instant::now());
         self.heard.set(false);
@@ -513,7 +514,7 @@ impl Flow {
             self.listening.replace(Some(Listening {
                 from: at,
                 draft: self.field.typed(),
-                by_space: self.space.get(),
+                here,
             }));
             self.field.set_text("");
             self.stage.show_words("", "");
@@ -527,7 +528,7 @@ impl Flow {
         self.stage.let_go();
         if let Some(listening) = self.listening.take() {
             // As the key of every menu, a tap puts it away
-            if self.pressed.get().elapsed() < TAP && !listening.by_space {
+            if self.pressed.get().elapsed() < TAP && !listening.here {
                 self.close();
             } else {
                 self.listened_in_vain(listening);
@@ -559,14 +560,19 @@ impl Flow {
         })
     }
 
-    fn by_space(&self) -> bool {
+    fn is_held_here(&self) -> bool {
         let listening = self.listening.borrow();
-        listening.as_ref().is_some_and(|it| it.by_space)
+        self.here.get() || listening.as_ref().is_some_and(|it| it.here)
+    }
+
+    fn hold_here(&self) {
+        self.here.set(true);
+        feed::press("hold");
     }
 
     fn goes(&self) -> Destination {
         let app = self.app.borrow();
-        let window = app.as_ref().filter(|_| !self.by_space());
+        let window = app.as_ref().filter(|_| !self.is_held_here());
         Destination::of(self.place(), window.map(|window| window.place))
     }
 
@@ -604,7 +610,7 @@ impl Flow {
     }
 
     fn written(self: &Rc<Self>, text: &str) {
-        let (goes, goes_on) = (self.goes(), self.by_space());
+        let (goes, goes_on) = (self.goes(), self.is_held_here());
         let listening = self.listening.take();
         if text.is_empty() {
             match listening {
@@ -929,24 +935,20 @@ impl Flow {
 
     fn key(self: &Rc<Self>, key: gdk::Key, alt: bool) -> bool {
         match key {
-            gdk::Key::Escape if self.listening.borrow().is_some() => {
-                self.space.set(false);
-                feed::press("cancel");
-            }
+            gdk::Key::Escape if self.listening.borrow().is_some() => feed::press("cancel"),
             gdk::Key::Escape => self.close(),
             gdk::Key::c if alt => self.copy(),
             gdk::Key::o if alt => self.open_in_app(),
             gdk::Key::_1 if alt => return self.answer_yes_no(true),
             gdk::Key::_2 if alt => return self.answer_yes_no(false),
             // The keyboard repeats a key that is held
-            gdk::Key::space if self.space.get() => {}
+            gdk::Key::space if self.is_held_here() => {}
             gdk::Key::space
                 if self.field.text.has_focus()
                     && self.field.typed().is_empty()
                     && self.field.button.job() == Some(Job::Dictate) =>
             {
-                self.space.set(true);
-                feed::press("hold");
+                self.hold_here();
             }
             _ => return false,
         }
@@ -989,7 +991,7 @@ impl Flow {
 
     fn press(self: &Rc<Self>) {
         match self.field.button.job() {
-            Some(Job::Dictate) => feed::press("hold"),
+            Some(Job::Dictate) => self.hold_here(),
             Some(Job::Hear) => feed::press("stop"),
             Some(Job::Stop) => self.stop(),
             Some(Job::Send | Job::Queue | Job::Answer) => self.enter(),
