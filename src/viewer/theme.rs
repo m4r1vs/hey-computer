@@ -694,10 +694,15 @@ window.hc-window {
 
 /* ---- The composer ---- */
 .hc-composer-wrap { padding: 0 24px 24px 24px; }
+/* As high above the window as the one of Android, 6 dp */
+.hc-composer > wavebar {
+  border-radius: 40px;
+  box-shadow: 0 3px 5px -1px rgba(0, 0, 0, 0.14), 0 6px 14px rgba(0, 0, 0, 0.16);
+}
 /* Its body is painted by the wave, because its walls give way */
 .hc-composer-row {
   min-height: 48px;
-  padding: 16px 16px 16px 28px;
+  padding: 16px 16px 16px 24px;
   color: var(--on-surface);
 }
 .hc-composer-text { margin-right: 16px; }
@@ -707,8 +712,7 @@ window.hc-window {
   caret-color: var(--primary);
   font-size: 18px;
 }
-.hc-composer-hint { font-size: 18px; color: var(--on-surface-variant); transition: color calc(150ms / var(--hc-speed)) linear; }
-.hc-composer-hint.hc-on-wave { color: var(--on-surface); }
+.hc-composer-hint { font-size: 18px; color: var(--on-surface-variant); }
 .hc-profile {
   min-height: 32px;
   min-width: 32px;
@@ -735,11 +739,16 @@ window.hc-window {
   transition: opacity calc(150ms / var(--hc-speed)) linear;
 }
 .hc-act blob { color: var(--primary); transition: color calc(150ms / var(--hc-speed)) linear; }
-.hc-act sign, .hc-act label { color: var(--on-primary); }
-.hc-act label { font-size: 14px; font-weight: 600; }
+.hc-act sign { color: var(--on-primary); }
 .hc-act > overlay { transition: transform calc(200ms / var(--hc-speed)) cubic-bezier(0.3, 1.5, 0.6, 1); }
-.hc-act:active > overlay { transform: scale(0.92); }
+.hc-act:active > overlay { transform: scale(0.86); }
 .hc-act:disabled { opacity: 0.38; }
+/* The bar of the overlay has the color that a stop has here */
+.hc-composer .hc-act.hc-stops blob { color: var(--primary-container); }
+.hc-composer .hc-act.hc-stops sign { color: var(--on-primary-container); }
+.hc-composer .hc-act:disabled { opacity: 1; }
+.hc-composer .hc-act:disabled blob { color: alpha(var(--on-surface), 0.1); }
+.hc-composer .hc-act:disabled sign { color: alpha(var(--on-surface), 0.38); }
 /* Beside the face, which looks over the edge below it */
 .hc-changes-chip {
   margin: 0 0 8px 112px;

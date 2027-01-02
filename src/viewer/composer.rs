@@ -19,7 +19,7 @@ use gtk4::{glib, graphene, prelude::*};
 use super::icons::{Sign, SignIcon};
 use super::markdown_view::clear_box;
 use super::motion::{self, Spring};
-use super::shape::{Blob, COOKIE4, Form, SOFT_BURST};
+use super::shape::{Blob, Form, SOFT_BURST};
 use super::wave::{Fitting, Pushed, WaveBar};
 
 /// Of the button.
@@ -40,7 +40,7 @@ const FITTING: Fitting = Fitting {
 /// bar: in the column above it.
 const ABOVE: Look = Look::At(300.0, -104.0);
 
-/// How far the button turns with each new job.
+/// How far the button turns at least with each new job.
 const JOB_TURN: f64 = std::f64::consts::FRAC_PI_2;
 
 /// It turns on while it stops something, once in nine seconds.
@@ -88,18 +88,12 @@ fn state(phase: Phase, has_text: bool, ended: State) -> State {
 }
 
 impl Job {
-    /// The shape, how wide the button is for it, and the sign. In the app an answer
-    /// has its words instead, since what it does is not what the button mostly does.
-    /// The large one of the overlay keeps its width.
-    fn look(self, large: bool) -> (Form, i32, Option<Sign>) {
-        let size = if large { LARGE } else { SIZE };
+    fn look(self) -> (Form, Sign) {
         match self {
-            Self::Send => (COOKIE4, size, Some(Sign::Up)),
-            Self::Queue if large => (COOKIE4, size, Some(Sign::Clock)),
-            Self::Queue => (Form::Pill(64.0 / 48.0), 64, Some(Sign::Clock)),
-            Self::Stop => (SOFT_BURST, size, Some(Sign::Stop)),
-            Self::Answer if large => (COOKIE4, size, Some(Sign::Check)),
-            Self::Answer => (Form::Pill(126.0 / 48.0), 126, None),
+            Self::Send => (Form::Cookie4, Sign::Up),
+            Self::Queue => (Form::Pill, Sign::Clock),
+            Self::Stop => (SOFT_BURST, Sign::Stop),
+            Self::Answer => (Form::Cookie4, Sign::Check),
         }
     }
 
@@ -115,7 +109,6 @@ impl Job {
 }
 
 struct Motion {
-    wide: Cell<Spring>,
     clear: Cell<Spring>,
     running: Cell<bool>,
 }
@@ -124,10 +117,8 @@ struct Motion {
 #[derive(Clone)]
 pub struct ActButton {
     pub root: gtk4::Button,
-    large: bool,
     blob: Blob,
     sign: SignIcon,
-    words: gtk4::Label,
     job: Rc<Cell<Option<Job>>>,
     angle: Rc<Cell<f64>>,
     turning: Rc<Cell<bool>>,
@@ -136,16 +127,11 @@ pub struct ActButton {
 
 impl ActButton {
     pub fn new(large: bool) -> Self {
-        let (form, size, _) = Job::default().look(large);
-        let blob = Blob::new(form, size, size);
+        let size = if large { LARGE } else { SIZE };
+        let blob = Blob::new(Job::default().look().0, size, size);
         let sign = SignIcon::new(Sign::Up, if large { 30 } else { 24 });
         let layers = gtk4::Overlay::builder().child(&blob).build();
         layers.add_overlay(&sign);
-        let words = gtk4::Label::builder()
-            .label(&copy::shared().turn.send_answer)
-            .visible(false)
-            .build();
-        layers.add_overlay(&words);
         let root = gtk4::Button::builder()
             .child(&layers)
             .focusable(false)
@@ -156,15 +142,12 @@ impl ActButton {
             .build();
         let button = Self {
             root,
-            large,
             blob,
             sign,
-            words,
             job: Rc::default(),
             angle: Rc::default(),
             turning: Rc::default(),
             motion: Rc::new(Motion {
-                wide: Cell::new(Spring::new(f64::from(size), motion::FAST)),
                 clear: Cell::new(Spring::new(1.0, motion::EFFECTS)),
                 running: Cell::new(false),
             }),
@@ -208,40 +191,41 @@ impl ActButton {
         if before == Some(job) {
             return;
         }
-        let (form, wide, sign) = job.look(self.large);
+        let (form, sign) = job.look();
+        set_css_flag(&self.root, "hc-stops", job == Job::Stop);
         self.root.set_tooltip_text(Some(job.says()));
         self.root
             .update_property(&[gtk4::accessible::Property::Label(job.says())]);
-        self.angle.set(self.angle.get() + JOB_TURN);
+        self.angle.set(upright(form, self.angle.get() + JOB_TURN));
         self.blob.become_form(form, self.angle.get());
         self.turn_on();
-        let (mut width, mut clear) = (self.motion.wide.get(), self.motion.clear.get());
-        width.go(f64::from(wide));
-        if before.is_some_and(|before| before.look(self.large).2 != sign) {
+        self.sign.set_sign(sign);
+        let mut clear = self.motion.clear.get();
+        if before.is_some() {
             clear.jump(0.0);
             clear.go(1.0);
         }
-        if let Some(sign) = sign {
-            self.sign.set_sign(sign);
-        }
-        self.sign.set_visible(sign.is_some());
-        self.words.set_visible(sign.is_none());
-        self.motion.wide.set(width);
         self.motion.clear.set(clear);
-        let (sign, words) = (self.sign.clone(), self.words.clone());
-        let motion = Rc::clone(&self.motion);
-        motion::animate(&self.root, &self.motion.running, move |root, dt| {
-            let (mut width, mut clear) = (motion.wide.get(), motion.clear.get());
-            let moving = width.step(dt) | clear.step(dt);
-            motion.wide.set(width);
+        let (sign, motion) = (self.sign.clone(), Rc::clone(&self.motion));
+        motion::animate(&self.root, &self.motion.running, move |_, dt| {
+            let mut clear = motion.clear.get();
+            let moving = clear.step(dt);
             motion.clear.set(clear);
-            root.set_width_request(width.value.round() as i32);
             sign.set_opacity(clear.value.clamp(0.0, 1.0));
-            words.set_opacity(clear.value.clamp(0.0, 1.0));
             motion.running.set(moving);
             moving
         });
     }
+}
+
+/// The first angle from `at` on at which a shape stands as it is meant to. The pill
+/// leans to the other side after a quarter.
+fn upright(form: Form, at: f64) -> f64 {
+    let step = match form {
+        Form::Pill => std::f64::consts::PI,
+        _ => std::f64::consts::FRAC_PI_2,
+    };
+    (at / step - 1e-6).ceil() * step
 }
 
 #[derive(Clone)]
@@ -525,11 +509,8 @@ impl ComposerWidgets {
         if !blank || phase.working {
             self.ended.set(State::Rest);
         }
-        let state = state(phase, !blank, self.ended.get());
-        self.wave.set_state(state);
-        // The grey of a hint is too weak on the darker wave
-        let is_dark = matches!(state, State::Thinking | State::Answering);
-        set_css_flag(&self.placeholder, "hc-on-wave", is_dark);
+        self.wave
+            .set_state(state(phase, !blank, self.ended.get()));
     }
 
     fn show_chips(&self) {

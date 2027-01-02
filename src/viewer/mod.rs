@@ -1537,8 +1537,12 @@ impl ViewerController {
         self.css_provider
             .load_from_string(&build_css(&roles, pal.as_ref(), dark));
         self.switcher.set_colors(switcher_colors(&roles));
-        self.composer
-            .set_tones(Tones::neutral(|name| role(&roles, name)));
+        let tones = Tones::neutral(|name| role(&roles, name));
+        // Only how it moves says that Computer thinks
+        self.composer.set_tones(Tones {
+            work: tones.rest,
+            ..tones
+        });
     }
 
     fn install_keys(self: &Rc<Self>) {
