@@ -2091,8 +2091,8 @@ pub struct Speak {
     /// keeping typed/CLI requests text-only.
     #[serde(default = "default_true")]
     pub voice_only: bool,
-    /// The two short sounds of `hey-computer-overlay`: when the microphone is open, and when
-    /// the words are on their way. They need nothing else of this table.
+    /// The two short sounds of speaking to Computer on Linux and the Mac: when the microphone is
+    /// open, and when the words are on their way. They need nothing else of this table.
     #[serde(default = "default_true")]
     pub sounds: bool,
     /// Default TTS command fed one sentence on stdin (`{lang}` replaced by

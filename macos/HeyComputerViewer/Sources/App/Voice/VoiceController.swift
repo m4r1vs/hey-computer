@@ -78,7 +78,7 @@ final class VoiceController {
         self.microphone = microphone
         listener = Listener(source: source, makeEar: makeEar)
         reader = Reader(voice: voice)
-        sounds = Sounds(settings: settings) { [weak window] in
+        sounds = Sounds(areOn: { [weak window] in window?.bootFlags.hasSounds == true }) { [weak window] in
             AssetResolver.resolveAsset(relativePath: $0, bootAssetsDir: window?.bootFlags.assetsDir)
         }
         answers = SpokenAnswers(reader: reader) { [weak window] text, part, isOver, hasCards in

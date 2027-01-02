@@ -83,7 +83,6 @@ final class VoiceControllerTests: XCTestCase {
         ])
         try await daemon.start()
         settings = try XCTUnwrap(UserDefaults(suiteName: suite))
-        settings.set(false, forKey: Sounds.setting)
         window = makeState(isPrompt: false)
         prompt = makeState(isPrompt: true)
         voice = SilentVoice()

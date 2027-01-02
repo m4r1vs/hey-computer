@@ -178,7 +178,6 @@ final class WindowGallery: XCTestCase {
     /// The button of an empty composer, and with words coming in, and an answer that is read aloud.
     private static func speak(_ state: AppState, draw: (String) async throws -> Void) async throws {
         let settings = try XCTUnwrap(UserDefaults(suiteName: "hc-gallery"))
-        settings.set(false, forKey: Sounds.setting)
         defer { settings.removePersistentDomain(forName: "hc-gallery") }
         let words = OSAllocatedUnfairLock(initialState: "Which one is less crowded?")
         let voice = VoiceController(
@@ -259,7 +258,7 @@ final class WindowGallery: XCTestCase {
         let thread = ViewerThread(id: "3", title: "When does the ferry leave?", turns: turns)
         func json(_ value: some Encodable) throws -> Any { try JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) }
         let data: [String: Any] = try [
-            "load_history": json(feed), "load_thread": json(thread), "boot": ["assetsDir": "", "profileThinkingLabels": [:], "remarkableAvailable": false, "remarkableDir": ""],
+            "load_history": json(feed), "load_thread": json(thread), "boot": ["assetsDir": "", "profileThinkingLabels": [:], "remarkableAvailable": false, "remarkableDir": "", "hasSounds": false],
             "render_markdown_file": ["title": "Knots", "filePath": "/tmp/notes/knots.md", "html": words(6), "markdown": "a"],
         ]
         let script = FileManager.default.temporaryDirectory.appendingPathComponent("hc-gallery-\(UUID().uuidString)")

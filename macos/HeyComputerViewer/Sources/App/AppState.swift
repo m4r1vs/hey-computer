@@ -143,6 +143,8 @@ public struct ToastItem: Identifiable, Equatable, Sendable {
 public struct BootFlags: Equatable, Sendable {
     public var remarkableAvailable: Bool
     public var remarkableDir: String
+    /// `sounds` of `[present.speak]`. Silent until that is known.
+    public var hasSounds: Bool
     public var assetsDir: String?
     public var dropCap: Bool
     public var showTurnInfo: Bool
@@ -150,12 +152,14 @@ public struct BootFlags: Equatable, Sendable {
     public init(
         remarkableAvailable: Bool = false,
         remarkableDir: String = "/Reading/Morning Brief",
+        hasSounds: Bool = false,
         assetsDir: String? = nil,
         dropCap: Bool = false,
         showTurnInfo: Bool = false
     ) {
         self.remarkableAvailable = remarkableAvailable
         self.remarkableDir = remarkableDir
+        self.hasSounds = hasSounds
         self.assetsDir = assetsDir
         self.dropCap = dropCap
         self.showTurnInfo = showTurnInfo
@@ -377,6 +381,7 @@ public final class AppState {
         bootFlags = BootFlags(
             remarkableAvailable: payload.remarkableAvailable,
             remarkableDir: payload.remarkableDir,
+            hasSounds: payload.hasSounds,
             assetsDir: payload.assetsDir,
             dropCap: bootFlags.dropCap,
             showTurnInfo: bootFlags.showTurnInfo

@@ -782,6 +782,7 @@ async fn handle_boot(state: Arc<BridgeState>) -> Result<Value> {
         "profileThinkingLabels": build_profile_thinking_labels(&config),
         "remarkableAvailable": remarkable_available,
         "remarkableDir": config.present.remarkable_dir,
+        "hasSounds": config.present.speak.sounds,
         "assetsDir": state.cfg.assets_dir.display().to_string(),
         "resumeState": resume_state,
         "history": history,

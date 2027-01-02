@@ -890,6 +890,7 @@ public struct BootPayload: Decodable, Equatable, Sendable {
     public var profileThinkingLabels: [String: String]
     public var remarkableAvailable: Bool
     public var remarkableDir: String
+    public var hasSounds: Bool
     public var assetsDir: String?
     public var resumeState: ViewerResumeState?
     public var history: ViewerHistoryFeed?
