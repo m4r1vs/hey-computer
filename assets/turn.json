@@ -7,7 +7,7 @@
   "flow": { "running": 0.95, "drifting": 0.05, "glide": 0.9, "stillAfterMs": 6000 },
   "vessel": {
     "level": 0.74, "speed": 420, "pull": 5, "damping": 1.15, "stopped": 5,
-    "give": 1.6, "most": 6, "least": -1.5, "listening": 0.3
+    "give": 1.6, "most": 6, "least": -1.5
   },
   "splash": {
     "in": { "lifts": [[0, 30, -13], [-62, 22, 7], [62, 22, 7]], "push": [44, -120], "drops": 8, "power": 1 },
@@ -16,7 +16,6 @@
     "catch": { "height": 9, "width": 30 }
   },
   "step": { "height": 7, "width": 38 },
-  "voice": { "loud": 20, "rippleMs": 560, "steady": 0.55, "floodMs": 600, "ebbMs": 350 },
   "tones": { "workMs": 300, "restMs": 700 },
   "needsYou": {
     "light": {

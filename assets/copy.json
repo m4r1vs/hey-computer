@@ -63,8 +63,6 @@
   "composer": {
     "send": "Send",
     "stop": "Stop",
-    "dictate": "Dictate",
-    "stopDictating": "Stop dictating",
     "listening": "Listening…",
     "writingDown": "Writing it down…",
     "nothingHeard": "Nothing heard",

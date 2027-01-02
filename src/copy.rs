@@ -188,8 +188,6 @@ pub struct VoiceCopy {
 pub struct ComposerCopy {
     pub send: String,
     pub stop: String,
-    pub dictate: String,
-    pub stop_dictating: String,
     pub listening: String,
     /// The words of a hold that is over are still being put into writing.
     pub writing_down: String,
