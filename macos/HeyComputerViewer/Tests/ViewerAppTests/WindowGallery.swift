@@ -203,7 +203,7 @@ final class WindowGallery: XCTestCase {
         ).environment(\.codeColors, AssetResolver.codeColors(bootAssetsDir: nil))
     }
 
-    private enum Scene: String, CaseIterable { case list, search, none, thread, working, queued, question, switcher, document, notices }
+    enum Scene: String, CaseIterable { case list, search, none, thread, working, queued, question, switcher, document, notices }
 
     /// What the bridge would say, of which the app asks for the list and the conversation.
     private static let bridge = #"""
@@ -218,7 +218,7 @@ final class WindowGallery: XCTestCase {
     }
     """#
 
-    private static func state(_ palette: URL, _ scene: Scene, in folder: URL, isPrompt: Bool = false) async throws -> AppState {
+    static func state(_ palette: URL, _ scene: Scene, in folder: URL, isPrompt: Bool = false) async throws -> AppState {
         let question = PendingQuestion(question: "Do you want me to book the ferry at nine?", kind: "yes_no", askedAtMs: 1)
         func words(_ count: Int) -> String {
             (1...count).map { "<h2>Part \($0)</h2><p>The ferry to the island leaves from the <strong>north quay</strong> at \($0) o'clock. It takes the long way when the wind is from the west, and nobody minds.</p><ul><li>a rope</li><li>a lamp</li></ul>" }.joined()

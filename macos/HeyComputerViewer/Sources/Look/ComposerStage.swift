@@ -458,7 +458,7 @@ public struct ComposerFace: NSViewRepresentable {
 
 public final class SeatView: NSView {
     let bead = Bead(size: WaveBar.face.size)
-    private let stage: ComposerStage
+    let stage: ComposerStage
     private var tracking: (area: NSTrackingArea, view: NSView)?
 
     init(_ stage: ComposerStage) {

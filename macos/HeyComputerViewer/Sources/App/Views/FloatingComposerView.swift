@@ -63,7 +63,7 @@ private enum ComposerPasteFileHelper {
 
 // MARK: - Auto-Growing Multiline NSTextView
 
-private final class ComposerNSTextView: NSTextView {
+final class ComposerNSTextView: NSTextView {
     var onSend: (() -> Void)?
     var onNudge: (() -> Void)?
     var onAttachItems: (([ComposerAttachment]) -> Void)?
@@ -484,7 +484,7 @@ struct FloatingComposerView: View {
     @State private var ended = WaveBar.State.rest
 
     private static let spacing: CGFloat = 8
-    static let space = "composer"
+    nonisolated static let space = "composer"
 
     private var isDark: Bool {
         colorScheme == .dark
