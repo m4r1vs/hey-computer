@@ -268,6 +268,14 @@ impl Answer {
         }
     }
 
+    /// The message that waits to be this turn.
+    pub fn waiting(&self, turn: u64) -> Option<String> {
+        let live = self.live.borrow();
+        let mut waiting = live.as_ref()?.queued_messages.iter();
+        let message = waiting.find(|message| message.turn_id == Some(turn))?;
+        Some(message.text.clone())
+    }
+
     pub fn remove_waiting(&self, turn: u64) {
         if let Some(live) = self.live.borrow_mut().as_mut() {
             live.remove_waiting(turn);
@@ -320,7 +328,7 @@ impl Answer {
             &ViewRenderEnv {
                 ui: &ui,
                 live_turn: live.as_ref(),
-                can_nudge: false,
+                can_nudge: self.question().is_none(),
                 palette: palette.as_ref(),
                 assets_dir: &self.assets,
                 vault_dir: self.vault.as_deref(),

@@ -1247,6 +1247,34 @@ impl Flow {
         }
     }
 
+    /// Takes the message back that waits to be this turn. With `nudge` it is asked at once instead, which
+    /// interrupts the running answer.
+    fn take_back(self: &Rc<Self>, turn: u64, nudge: bool) {
+        let text = self.answer.waiting(turn).filter(|_| nudge);
+        let (flow, round) = (Rc::clone(self), self.round.get());
+        let told = move |said: anyhow::Result<Option<u64>>| {
+            let Ok(taken) = said else { return };
+            if flow.round.get() != round {
+                return;
+            }
+            flow.answer.remove_waiting(turn);
+            flow.draw();
+            let Some(text) = text.filter(|_| taken.is_some()) else {
+                return;
+            };
+            if flow.answer.question().is_some() {
+                // It would be taken as the answer
+                flow.give_back(&text, "a question came before the message");
+                return;
+            }
+            flow.subject.borrow_mut().interrupt = true;
+            flow.ask(text, InputSource::Typed, None, true);
+        };
+        self.with_transport(move |transport| {
+            stream::send_cancel_thread_with_transport(transport, turn, told);
+        });
+    }
+
     /// The next of those that waited, below the answer that is there.
     fn go_on(self: &Rc<Self>) {
         let mut waiting = self.waiting.borrow_mut();
@@ -1580,22 +1608,13 @@ impl Flow {
                 let flow = flow();
                 Rc::new(move |conversation, text| flow.reply(conversation, text, false))
             },
-            on_nudge_waiting: Rc::new(|_| {}),
+            on_nudge_waiting: {
+                let flow = flow();
+                Rc::new(move |turn| flow.take_back(turn, true))
+            },
             on_remove_waiting: {
                 let flow = flow();
-                Rc::new(move |turn| {
-                    let flow = Rc::clone(&flow);
-                    let again = Rc::clone(&flow);
-                    flow.with_transport(move |transport| {
-                        let told = move |said: anyhow::Result<Option<u64>>| {
-                            if said.is_ok() {
-                                again.answer.remove_waiting(turn);
-                                again.draw();
-                            }
-                        };
-                        stream::send_cancel_thread_with_transport(transport, turn, told);
-                    });
-                })
+                Rc::new(move |turn| flow.take_back(turn, false))
             },
             on_activity_toggled: {
                 let flow = flow();
