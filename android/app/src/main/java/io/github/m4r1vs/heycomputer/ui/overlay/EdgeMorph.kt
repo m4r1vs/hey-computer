@@ -470,7 +470,6 @@ internal class EdgeMorphState {
 internal fun EdgeMorph(
     state: EdgeMorphState,
     mascot: MascotState,
-    level: () -> Float,
     isListening: Boolean,
     onOpen: () -> Unit,
     onBeat: () -> Unit,
@@ -525,11 +524,6 @@ internal fun EdgeMorph(
         }
     }
 
-    val loudness by animateFloatAsState(
-        level(),
-        spring(dampingRatio = 0.6f, stiffness = 420f),
-        label = "assistantLoudness",
-    )
     LaunchedEffect(mascot, isListening) {
         if (isListening) mascot.bounds = { state.orbBounds ?: Rect.Zero }
     }
@@ -649,7 +643,6 @@ internal fun EdgeMorph(
                 out = state.out,
                 torn = state.torn,
                 fastTear = state.isFastTearing,
-                loudness = loudness,
                 phase = phase(),
                 downProgress = effDownProgress,
                 leftProgress = effLeftProgress,
@@ -797,15 +790,7 @@ internal fun EdgeMorph(
                             alpha = state.out.within(0.45f, 0.9f) * shapeFade
                         },
                 ) {
-                    Box(
-                        Modifier
-                            .align(Alignment.Center)
-                            .graphicsLayer {
-                                scaleX = 1f + 0.22f * loudness
-                                scaleY = scaleX
-                            },
-                        Alignment.Center,
-                    ) {
+                    Box(Modifier.align(Alignment.Center), Alignment.Center) {
                         rememberBeatClock(BEAT_MS) {
                             if (isListening && !state.pickerEngaged) {
                                 onBeat()
@@ -1153,7 +1138,6 @@ private class Drop(
     private val out: Float,
     private val torn: Float,
     private val fastTear: Boolean,
-    private val loudness: Float,
     private val phase: Float,
     private val downProgress: Float,
     private val leftProgress: Float,
@@ -1220,16 +1204,15 @@ private class Drop(
     private fun traceBall(path: Path) = path.trace { ballAt(2 * PI.toFloat() * it) }
 
     /**
-     * The outline of the free ball, from the side of the edge upwards. Trembles with the voice and
+     * The outline of the free ball, from the side of the edge upwards. It trembles a little and
      * pulls into an area-preserving teardrop with the lower half leading under downward drag.
      */
     fun ballAt(angle: Float): Offset {
-        val ripple = sin(2 * angle + phase * 2) * (0.012f + 0.035f * loudness) +
-            sin(3 * angle - phase * 3) * (0.008f + 0.03f * loudness)
+        val ripple = sin(2 * angle + phase * 2) * 0.012f + sin(3 * angle - phase * 3) * 0.008f
         // The other end of the neck: a tip that draws back into the ball.
         val fromTip = minOf(angle, 2 * PI.toFloat() - angle) / TIP_ANGLE
         val tip = if (fromTip < 1f) (1f - fromTip) * (1f - fromTip) * (1f - torn.within(0f, 0.9f)) else 0f
-        val reach = radius * (1f + torn * (ripple + 0.14f * loudness)) + tip * (tearDepth - radius - tearNeck)
+        val reach = radius * (1f + torn * ripple) + tip * (tearDepth - radius - tearNeck)
 
         val cosA = cos(angle)
         val sinA = sin(angle)

@@ -83,54 +83,6 @@ internal class Springy(private val precision: Double, spring: FaceLook.Spring) {
     }
 }
 
-/** Reaches its target after a fixed time, on Material's standard curve. */
-internal class Glide {
-    private var from = 0.0
-    private var target = 0.0
-    private var passed = 0.0
-    private var time = 0.0
-    var value = 0.0
-        private set
-    val isMoving get() = passed < time
-
-    fun jump(to: Double) {
-        from = to
-        value = to
-        target = to
-        passed = time
-    }
-
-    fun go(to: Double, millis: Double) {
-        if (to == target) return
-        from = value
-        target = to
-        passed = 0.0
-        time = millis / 1000
-    }
-
-    fun end() = jump(target)
-
-    fun step(dt: Double) {
-        if (!isMoving) return
-        passed = (passed + dt).coerceAtMost(time)
-        value = lerp(from, target, standard(passed / time))
-    }
-
-    /** `cubic-bezier(0.4, 0, 0.2, 1)` */
-    private fun standard(x: Double): Double {
-        if (x >= 1) return 1.0
-        var low = 0.0
-        var high = 1.0
-        repeat(20) {
-            val t = (low + high) / 2
-            val s = 1 - t
-            if (3 * s * s * t * 0.4 + 3 * s * t * t * 0.2 + t * t * t < x) low = t else high = t
-        }
-        val t = (low + high) / 2
-        return t * t * (3 - 2 * t)
-    }
-}
-
 /** The wave is measured in this box, and every bar is laid onto it. */
 internal const val BOX_WIDTH = 755.0
 internal const val BOX_HEIGHT = 140.0
@@ -307,13 +259,6 @@ internal class WaveSurface {
 
     /** The place bobs up and the wave follows. */
     fun push(x: Double, width: Double, by: Double) = near(x, 3 * width) { i, away -> speed[i] += by * bell(away, width) }
-
-    /** Holds a place at a height, for a voice that makes waves. */
-    fun drive(x: Double, at: Double) = near(x, 24.0) { i, away ->
-        val part = bell(away, 10.0)
-        height[i] = lerp(height[i], at, part)
-        speed[i] *= 1 - part
-    }
 
     fun calm() {
         height.fill(0.0)

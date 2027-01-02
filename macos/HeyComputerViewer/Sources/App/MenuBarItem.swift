@@ -100,8 +100,9 @@ final class MenuBarItem: NSObject, MenuBarFace {
         item.button?.image = Self.picture(hasFace ? face.eyes : nil, needsUser: needsUser)
     }
 
-    /// Drawn in the colors of the menu bar, which are those of the picture behind it.
-    static func picture(_ eyes: CGPath?, needsUser: Bool) -> NSImage {
+    /// Drawn in the colors of the menu bar, which are those of the picture behind it, and on whatever thread the
+    /// system likes.
+    nonisolated static func picture(_ eyes: CGPath?, needsUser: Bool) -> NSImage {
         let size = NSSize(width: 30, height: 22)
         return NSImage(size: size, flipped: true) { _ in
             guard let context = NSGraphicsContext.current?.cgContext else { return false }

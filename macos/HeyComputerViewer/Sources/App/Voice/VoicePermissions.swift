@@ -24,12 +24,12 @@ final class VoicePermissions {
 
     private var panel: NSPanel?
 
-    func explain(_ kind: Kind, copy: SharedCopy, accent: Color) {
+    func explain(_ kind: Kind, copy: SharedCopy, accent: Color, notNow: @escaping () -> Void) {
         panel?.close()
         let note = PermissionNote(kind: kind, copy: copy.voice, accent: accent) { [weak self] opensSettings in
             self?.panel?.close()
             self?.panel = nil
-            if opensSettings { Self.openSettings(kind) }
+            if opensSettings { Self.openSettings(kind) } else { notNow() }
         }
         let panel = PromptPanel(title: copy.brand.app) { _ in false }
         panel.contentView = NoteHost(rootView: note)
@@ -41,7 +41,7 @@ final class VoicePermissions {
         self.panel = panel
     }
 
-    private static func openSettings(_ kind: Kind) {
+    static func openSettings(_ kind: Kind) {
         // This puts the app into the list, which otherwise does not have it. macOS shows a question of its own.
         if kind == .key { _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) }
         NSWorkspace.shared.open(kind.pane)

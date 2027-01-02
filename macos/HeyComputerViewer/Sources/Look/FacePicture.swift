@@ -7,7 +7,6 @@ struct FacePicture {
     private static let easing = (far: 0.45, near: 0.16, lean: 0.6)
     private static let leaning = (body: 0.018, eyes: 0.05, turn: 3.5)
     private static let brow = (sideways: 24.0, down: 55.0, raise: 50.0, raiseTurn: 7.0, lowerTurn: 5.0)
-    private static let voiceGrows = 0.07
     private static let pressing = (away: 0.035, flat: 0.13, wide: 0.07, dent: 0.09, dentWidth: 0.5)
     private static let brows = (left: Path(path(Look.face.glyph.leftBrow)), right: Path(path(Look.face.glyph.rightBrow)))
 
@@ -22,13 +21,13 @@ struct FacePicture {
     /// `form` is what a jump does to all of it, and `trunk` how much there is of the body.
     init(_ face: Face, size: Double, _ form: CGAffineTransform = .identity, trunk: Double = 1) {
         self.size = size
-        let grown = 1 + Self.voiceGrows * face.loud.value, press = face.press.value
+        let press = face.press.value
         let pushed = CGPoint(x: face.pressPoint.x, y: face.pressPoint.y - Face.pressBelow)
         let away = -Self.pressing.away * press / max(0.01, hypot(pushed.x, pushed.y))
         let lean = Self.direction(face.lean.value, Self.easing.lean)
-        let whole = form.scaledBy(x: size * grown, y: size * grown).translatedBy(x: pushed.x * away, y: pushed.y * away)
+        let whole = form.scaledBy(x: size, y: size).translatedBy(x: pushed.x * away, y: pushed.y * away)
         middle = CGPoint(x: lean.x * Self.leaning.body, y: lean.y * Self.leaning.body).applying(whole)
-        radius = 0.46 * size * grown * trunk * (abs(form.a * form.d - form.b * form.c)).squareRoot()
+        radius = 0.46 * size * trunk * (abs(form.a * form.d - form.b * form.c)).squareRoot()
         body = Self.body(face, CGAffineTransform(a: whole.a, b: whole.b, c: whole.c, d: whole.d, tx: 0, ty: 0).scaledBy(x: trunk, y: trunk), from: atan2(pushed.y, pushed.x))
         // They lie in front of the body, so they go further.
         eyes = Self.eyes(
@@ -70,8 +69,6 @@ struct FacePicture {
         let front = front.scaledBy(x: unit, y: unit).translatedBy(x: -glyph.middle.x, y: -glyph.middle.y)
         let near = max(0, min(1, face.near.value)), wide = max(0.05, min(1.1, face.open.value * face.blink.value))
         let look = direction(face.brows.value, easing.far), pupils = face.pupils.value
-        // What is left of a voice when the mood has changed is that of somebody who listened.
-        let voice = [face.shownMood, .listening].lazy.map { Look.face.moods[$0]!.voice }.first { $0 > 0 } ?? 0
         let path = CGMutablePath()
         for (eye, side, brow, lift) in [
             (glyph.eyes[0], -1.0, brows.left, face.leftLift.value), (glyph.eyes[1], 1.0, brows.right, face.rightLift.value),
@@ -82,7 +79,7 @@ struct FacePicture {
             path.addPath(brow.cgPath, transform: front
                 .translatedBy(
                     x: look.x * Self.brow.sideways,
-                    y: look.y * Self.brow.down - raised * Self.brow.raise - lift - voice * face.loud.value
+                    y: look.y * Self.brow.down - raised * Self.brow.raise - lift
                 )
                 .translatedBy(x: eye.x, y: glyph.browHeight).rotated(by: side * turned * .pi / 180)
                 .translatedBy(x: -eye.x, y: -glyph.browHeight))

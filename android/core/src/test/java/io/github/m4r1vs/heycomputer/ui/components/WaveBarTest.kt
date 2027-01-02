@@ -62,10 +62,12 @@ class WaveBarTest {
     }
 
     @Test
-    fun nothingIsDrawnAtRest() {
-        bar.become(State.ANSWER)
-        run(30.0) { bar.nextIn() == null }
-        assertNull(bar.nextIn())
+    fun nothingIsDrawnAtRestNorWhileItListens() {
+        for (state in listOf(State.ANSWER, State.LISTENING)) {
+            bar.become(state)
+            run(30.0) { bar.nextIn() == null }
+            assertNull("$state", bar.nextIn())
+        }
     }
 
     @Test

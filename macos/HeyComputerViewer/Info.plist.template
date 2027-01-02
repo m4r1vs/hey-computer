@@ -31,7 +31,7 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Computer hears you while you hold left Command and A, or dictate into a message.</string>
+    <string>Computer hears you while you hold left Command and A.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>What you say becomes text on this Mac, before it is sent to Computer.</string>
     <key>NSPrincipalClass</key>

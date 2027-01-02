@@ -47,8 +47,6 @@ struct Face {
             aim()
         }
     }
-    /// How loud the voice is, from 0 to 1. Only some moods show it.
-    var level = 0.0 { didSet { if level != oldValue { aim() } } }
     /// It blinks, looks around and turns, all by itself.
     var isAlive: Bool {
         didSet {
@@ -75,7 +73,7 @@ struct Face {
     private var pokes = 0, lastPoke = -Double.infinity
 
     private(set) var pupils, brows, lean: SprungPoint
-    private(set) var near, leftLift, rightLift, frown, open, tilt, press, loud: Sprung
+    private(set) var near, leftLift, rightLift, frown, open, tilt, press: Sprung
     private(set) var blink = Eased(1)
     private var blinking = Blink.open
     /// Turns of the body so far, and how fast it turns.
@@ -92,7 +90,7 @@ struct Face {
         (pupils, brows, lean) = (.init(springs.pupils, 0.008), .init(springs.brows, 0.008), .init(springs.lean, 0.02))
         (leftLift, rightLift, frown) = (.init(0, springs.mood, 0.1), .init(0, springs.mood, 0.1), .init(0, springs.mood, 0.05))
         (near, open, tilt) = (.init(0, springs.near, 0.002), .init(1, springs.quick, 0.002), .init(0, springs.lean, 0.02))
-        (press, loud) = (.init(0, springs.quick, 0.002), .init(0, springs.quick, 0.002))
+        press = .init(0, springs.quick, 0.002)
         live()
     }
 
@@ -251,7 +249,6 @@ struct Face {
         open.go(to: mood.open, isStill: isStill)
         tilt.go(to: mood.tilt, isStill: isStill)
         press.go(to: isPressed ? 1 : 0, isStill: isStill)
-        loud.go(to: mood.voice > 0 ? level : 0, isStill: isStill)
         pupils.go(to: point, isStill: isStill)
         brows.go(to: point, isStill: isStill)
         lean.go(to: point, isStill: isStill)
@@ -270,13 +267,11 @@ struct Face {
     var pace: Double {
         // A blink now and then, of a face that nobody does anything with.
         if hurries { return isResting ? 1 / 30 : 1 / 60 }
-        // A voice moves it by a point or two, and it turns by less.
-        if loud.isMoving { return 1 / 30 }
         return turns ? 1 / 15 : untilNext
     }
 
     /// Of the eyes and brows alone.
-    var paceOfEyes: Double { hurries || loud.isMoving ? 1 / 30 : untilNext }
+    var paceOfEyes: Double { hurries ? 1 / 30 : untilNext }
 
     private var untilNext: Double {
         let due = [blinkDue, pastimeDue, beatDue, restDue, forgetDue].compactMap(\.self).min()
@@ -311,7 +306,7 @@ struct Face {
         if isDue(&pastimeDue) { passTime() }
         pupils.step(dt); brows.step(dt); lean.step(dt); near.step(dt)
         leftLift.step(dt); rightLift.step(dt); frown.step(dt); open.step(dt); tilt.step(dt)
-        press.step(dt); loud.step(dt); blink.step(dt)
+        press.step(dt); blink.step(dt)
         goOnBlinking()
         if turns {
             // It gets going and comes to a stop so slowly that neither catches the eye.

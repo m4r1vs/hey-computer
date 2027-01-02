@@ -18,7 +18,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -50,9 +49,7 @@ import io.github.m4r1vs.heycomputer.ui.components.rememberBeatClock
 import io.github.m4r1vs.heycomputer.ui.theme.question
 
 enum class ComposerAction {
-    DICTATE,
-
-    /** Ends the dictation. */
+    /** Ends the listening. */
     HEARD,
     SEND,
 
@@ -79,7 +76,7 @@ internal fun composerAction(
     isListening -> ComposerAction.HEARD
     hasText -> sendAs
     canStop && sendAs != ComposerAction.ANSWER -> ComposerAction.STOP
-    else -> ComposerAction.DICTATE
+    else -> sendAs
 }
 
 /** One button for all actions: its shape, color and icon change into those of the next [action]. */
@@ -89,7 +86,6 @@ internal fun ComposerButton(
     action: ComposerAction,
     enabled: Boolean,
     label: String,
-    loudness: () -> Float,
     /** The burst of [ComposerAction.HEARD] turned by one of its points. */
     onStopBeat: () -> Unit,
     onClick: () -> Unit,
@@ -111,7 +107,7 @@ internal fun ComposerButton(
     val container by animateColorAsState(
         when {
             !enabled -> colors.onSurface.copy(alpha = 0.1f)
-            action == ComposerAction.DICTATE || action == ComposerAction.STOP -> colors.primaryContainer
+            action == ComposerAction.STOP -> colors.primaryContainer
             else -> colors.primary
         },
         motion.defaultEffectsSpec(),
@@ -120,7 +116,7 @@ internal fun ComposerButton(
     val content by animateColorAsState(
         when {
             !enabled -> colors.onSurface.copy(alpha = 0.38f)
-            action == ComposerAction.DICTATE || action == ComposerAction.STOP -> colors.onPrimaryContainer
+            action == ComposerAction.STOP -> colors.onPrimaryContainer
             else -> colors.onPrimary
         },
         motion.defaultEffectsSpec(),
@@ -130,7 +126,7 @@ internal fun ComposerButton(
     val interactions = remember { MutableInteractionSource() }
     val isPressed by interactions.collectIsPressedAsState()
     val press by animateFloatAsState(if (isPressed) 0.86f else 1f, motion.fastSpatialSpec(), label = "composerPress")
-    // It turns while something is going on: a dictation, or a turn that can be cancelled.
+    // It turns while something is going on: it listens, or there is a turn that can be cancelled.
     val turn = if (action == ComposerAction.HEARD || action == ComposerAction.STOP) {
         rememberBeatClock(TURN_MS / BURST_POINTS) {
             if (action == ComposerAction.HEARD) onStopBeat()
@@ -144,10 +140,9 @@ internal fun ComposerButton(
         modifier = modifier
             .size(BUTTON_SIZE)
             .drawBehind {
-                val size = press * (1f + LOUDER * loudness())
                 val turned = (turn?.longValue ?: 0L) % TURN_MS * 360f / TURN_MS
                 rotate(turned + (progress.value - 1f) * 90f) {
-                    scale(size) {
+                    scale(press) {
                         scale(this.size.width, this.size.height, pivot = Offset.Zero) {
                             drawPath(morph.toPath(progress.value, path), container)
                         }
@@ -182,7 +177,6 @@ internal fun ComposerButton(
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 private val ComposerAction.shape: RoundedPolygon
     get() = when (this) {
-        ComposerAction.DICTATE -> MaterialShapes.Circle
         ComposerAction.HEARD, ComposerAction.STOP -> MaterialShapes.SoftBurst
         ComposerAction.SEND, ComposerAction.ANSWER -> MaterialShapes.Cookie4Sided
         ComposerAction.QUEUE -> MaterialShapes.Pill
@@ -190,7 +184,6 @@ private val ComposerAction.shape: RoundedPolygon
 
 private val ComposerAction.icon: ImageVector
     get() = when (this) {
-        ComposerAction.DICTATE -> Icons.Rounded.Mic
         ComposerAction.HEARD, ComposerAction.STOP -> Icons.Rounded.Stop
         ComposerAction.SEND -> Icons.Rounded.ArrowUpward
         ComposerAction.QUEUE -> Icons.Rounded.Schedule
@@ -198,7 +191,6 @@ private val ComposerAction.icon: ImageVector
     }
 
 internal val BUTTON_SIZE = 48.dp
-private const val LOUDER = 0.12f
 private const val TURN_MS = 9_000L
 
 /** Of [MaterialShapes.SoftBurst]. */

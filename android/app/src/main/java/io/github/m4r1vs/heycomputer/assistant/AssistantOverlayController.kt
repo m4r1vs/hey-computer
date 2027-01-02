@@ -60,7 +60,6 @@ sealed interface OverlayUiState {
 
     data class Listening(
         val partialText: String = "",
-        val rmsDb: Float = 0f,
         val conversationId: Long? = null,
         val replyToTurnId: Long? = null,
         val isReady: Boolean = false,
@@ -821,26 +820,6 @@ class AssistantOverlayController(
         _autoDismissEvents.tryEmit(Unit)
     }
 
-    fun onStartFollowUpVoice(turnId: Long, conversationId: Long?) {
-        attachedForOverlayView = false
-        cancelPickerJobs()
-        if (!backend.enrollmentState.value.isEnrolled) {
-            onSessionShown()
-            return
-        }
-        startVoiceFlow(conversationId = conversationId, replyToTurnId = turnId)
-    }
-
-    fun onStartNewVoice() {
-        attachedForOverlayView = false
-        cancelPickerJobs()
-        if (!backend.enrollmentState.value.isEnrolled) {
-            onSessionShown()
-            return
-        }
-        startVoiceFlow(conversationId = null, replyToTurnId = null)
-    }
-
     fun onSwitchToTyping() {
         val current = _uiState.value
         val wasEditing = current is OverlayUiState.Editing
@@ -873,14 +852,6 @@ class AssistantOverlayController(
         if (!wasEditing) {
             haptics.play(HapticCue.SWITCH_TO_TYPING)
         }
-    }
-
-    fun onStartVoiceFromEditing() {
-        val current = _uiState.value as? OverlayUiState.Editing
-        startVoiceFlow(
-            conversationId = current?.conversationId ?: pendingConversationId,
-            replyToTurnId = current?.replyToTurnId ?: pendingReplyToTurnId,
-        )
     }
 
     fun onRetry() {
@@ -1215,10 +1186,6 @@ class AssistantOverlayController(
                     _uiState.value = current.copy(isReady = true)
                 }
 
-                is SpeechEvent.RmsChanged -> {
-                    _uiState.value = current.copy(rmsDb = event.rmsDb)
-                }
-
                 is SpeechEvent.LanguageDetected -> {
                     _uiState.value = current.copy(detectedLanguage = event.languageTag)
                 }
@@ -1302,7 +1269,6 @@ class AssistantOverlayController(
                     )
                 }
 
-                SpeechEvent.Interrupted,
                 is SpeechEvent.ModelDownloading,
                 is SpeechEvent.ModelDownloadComplete,
                 is SpeechEvent.ModelDownloadFailed,
@@ -1569,7 +1535,7 @@ class AssistantOverlayController(
         defaultSpeechLanguages().first()
 
     private companion object {
-        const val NO_MATCH_BANNER = "Didn't catch that — tap mic or type"
+        const val NO_MATCH_BANNER = "Didn't catch that — type it instead"
         const val OVERLAY_OPEN_HAPTIC_DELAY_MS = 35L
         const val PICKER_FEED_LIMIT = 20L
         const val HOVER_PREFETCH_DELAY_MS = 120L

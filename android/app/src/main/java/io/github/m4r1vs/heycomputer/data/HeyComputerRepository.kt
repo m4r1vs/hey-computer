@@ -144,7 +144,7 @@ interface HeyComputerBackend {
      * Has [text] wait for the end of the turn that runs in the conversation of [replyToTurnId]. The result is the id
      * of its own turn. The [activeTurn] stays the one that runs.
      */
-    suspend fun queueFollowUp(text: String, source: InputSource, replyToTurnId: Long): Result<Long> =
+    suspend fun queueFollowUp(text: String, replyToTurnId: Long): Result<Long> =
         Result.failure(IOException(NO_CONNECTION))
 
     /** False if the turn had begun before it could be taken back, or was taken in by the one that runs. */
@@ -662,13 +662,13 @@ class HeyComputerRepository(
             Result.failure(e)
         }
 
-    override suspend fun queueFollowUp(text: String, source: InputSource, replyToTurnId: Long): Result<Long> {
+    override suspend fun queueFollowUp(text: String, replyToTurnId: Long): Result<Long> {
         val request = Request.Ask(
             text = text.trim(),
-            source = source,
+            source = InputSource.TYPED,
             replyTo = replyToTurnId,
             // Left as soon as it is accepted, and the turn goes on without it. An ask without a stream belongs to the
-            // machine that the server runs on, which would read the answer to a dictated one aloud.
+            // machine that the server runs on.
             stream = true,
             origin = OriginContext(
                 deviceId = store.state.value.deviceId.ifBlank { null },

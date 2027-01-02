@@ -2,15 +2,13 @@ import Foundation
 import Observation
 
 /// What happens while somebody speaks, in the words of the live feed that the Linux dictation program
-/// writes. So the overlay, the face in the menu bar and the composer read the same on both systems.
+/// writes. So the overlay reads the same on both systems.
 public struct HoldEvent: Equatable, Sendable {
     public enum What: Equatable, Sendable {
         /// The key is down.
         case down
         /// The microphone really runs.
         case open
-        /// Loudness from 0 to 1, at most 30 times a second.
-        case level(Double)
         /// `final` will not change any more, `live` may.
         case words(final: String, live: String)
         /// The key is up.
@@ -62,7 +60,6 @@ public final class HoldState {
 
     public private(set) var id = 0
     public private(set) var phase = Phase.idle
-    public private(set) var level = 0.0
     public private(set) var final = ""
     public private(set) var live = ""
 
@@ -77,17 +74,16 @@ public final class HoldState {
         guard event.id >= id else { return }
         if event.id > id {
             id = event.id
-            (phase, level, final, live) = (.idle, 0, "", "")
+            (phase, final, live) = (.idle, "", "")
         }
         switch event.what {
         case .down: phase = .down
         case .open: phase = .open
-        case .level(let now): level = now
         case .words(let final, let live): (self.final, self.live) = (final, live)
-        case .up(let verdict): (phase, level) = (verdict == .tap ? .tap : .speech, 0)
+        case .up(let verdict): phase = verdict == .tap ? .tap : .speech
         case .text(let text): phase = .text(text)
-        case .cancelled: (phase, level) = (.cancelled, 0)
-        case .failed(let reason): (phase, level) = (.failed(reason), 0)
+        case .cancelled: phase = .cancelled
+        case .failed(let reason): phase = .failed(reason)
         }
     }
 

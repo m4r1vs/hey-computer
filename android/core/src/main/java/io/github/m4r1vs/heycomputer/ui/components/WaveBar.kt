@@ -3,7 +3,6 @@ package io.github.m4r1vs.heycomputer.ui.components
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
-import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
@@ -60,13 +59,6 @@ class WaveBar(private val random: Random = Random.Default) {
     private val giveLeft = Springy(0.02, look.springs.quick)
     private val giveRight = Springy(0.02, look.springs.quick)
     private val caught = Springy(0.02, look.springs.mood)
-    private val flood = Glide()
-    private val tint = Glide()
-    private var loudness = 0.0
-
-    /** The voice as the water has it. */
-    var heard = 0.0
-        private set
 
     /** The edge that the face looks over, and where it will be: of the bar, or of a card above it. Up is less. */
     var line = 0.0
@@ -153,8 +145,6 @@ class WaveBar(private val random: Random = Random.Default) {
             surface.calm()
             drops.forEach { it.isThere = false }
             for (spring in listOf(giveLeft, giveRight, caught, hop, squash)) spring.jump(0.0)
-            tint.end()
-            flood.end()
             enter(Phase.SEAT)
         }
         settle()
@@ -166,16 +156,9 @@ class WaveBar(private val random: Random = Random.Default) {
         val before = state
         state = next
         laterAt = Double.MAX_VALUE
-        flood.go(if (next == State.LISTENING) 1.0 else 0.0, if (next == State.LISTENING) turn.voice.floodMs else turn.voice.ebbMs)
-        tint.go(if (next == State.THINKING) 1.0 else 0.0, if (next == State.THINKING) turn.tones.workMs else turn.tones.restMs)
         surface.damping = if (next == State.STOPPED) turn.vessel.stopped else turn.vessel.damping
-        if (next != State.LISTENING) loudness = 0.0
         stir()
         if (!dives) cheers = next == State.ANSWER && before == State.THINKING
-        if (!isNew || isReduced) {
-            flood.end()
-            tint.end()
-        }
         if (!isNew) {
             clock.settle()
             cheers = false
@@ -195,11 +178,6 @@ class WaveBar(private val random: Random = Random.Default) {
         stir()
     }
 
-    /** The voice, from 0 to 1. */
-    fun hear(level: Double) {
-        loudness = level.coerceIn(0.0, 1.0)
-    }
-
     /** The edge the face looks over is [above] the bar, and will be at [goal]: that of a card, for example. */
     fun lineAt(above: Double, goal: Double = above) {
         line = -above
@@ -211,7 +189,7 @@ class WaveBar(private val random: Random = Random.Default) {
     fun stir() {
         if (state == State.THINKING) clock.run() else clock.drift()
         stillAt =
-            if (state == State.THINKING || state == State.LISTENING || isReduced) {
+            if (state == State.THINKING || isReduced) {
                 Double.MAX_VALUE
             } else {
                 clock.now + turn.flow.stillAfterMs / 1000
@@ -401,15 +379,7 @@ class WaveBar(private val random: Random = Random.Default) {
     /** How high the bar is for the wave: a field with many lines is not filled any higher. */
     private val filled get() = min(height, TALLEST)
 
-    /** While it listens, the crest sits at the microphone. */
-    private fun moment(): Moment = clock.moment(ribbon, isReduced).apply {
-        val wet = flood.value
-        if (wet > 0.001) {
-            crest = lerp(crest, inBox(width - BUTTON), wet)
-            energy = max(energy, wet * (0.3 + 0.7 * heard))
-        }
-        lift *= BOX_HEIGHT / filled
-    }
+    private fun moment(): Moment = clock.moment(ribbon, isReduced).apply { lift *= BOX_HEIGHT / filled }
 
     private fun surfaceOf(moment: Moment, x: Double): Double {
         val at = inBox(x)
@@ -471,8 +441,7 @@ class WaveBar(private val random: Random = Random.Default) {
     /** A wall gives way under the wave that stands at it. */
     private fun pushWalls() {
         val vessel = turn.vessel
-        val soft = if (state == State.LISTENING) vessel.listening else 1.0
-        fun want(high: Double) = max(soft * vessel.most * tanh(vessel.give * high / vessel.most), vessel.least)
+        fun want(high: Double) = max(vessel.most * tanh(vessel.give * high / vessel.most), vessel.least)
         giveLeft.go(want(surface.left))
         giveRight.go(want(surface.right))
     }
@@ -481,9 +450,8 @@ class WaveBar(private val random: Random = Random.Default) {
 
     private val isMoving
         get() = !isReduced && (
-            !clock.isStill || surface.isAwake || phase == Phase.DIVE || phase == Phase.RISE || flood.isMoving || tint.isMoving ||
-                state == State.LISTENING || hop.isMoving || squash.isMoving || caught.isMoving || giveLeft.isMoving ||
-                giveRight.isMoving || drops.any { it.isThere }
+            !clock.isStill || surface.isAwake || phase == Phase.DIVE || phase == Phase.RISE || hop.isMoving ||
+                squash.isMoving || caught.isMoving || giveLeft.isMoving || giveRight.isMoving || drops.any { it.isThere }
         )
 
     /** In so many seconds the next picture is worth drawing: 0 for the next frame, null for none before something happens. */
@@ -515,16 +483,7 @@ class WaveBar(private val random: Random = Random.Default) {
         caught.step(dt)
         giveLeft.step(dt)
         giveRight.step(dt)
-        flood.step(dt)
-        tint.step(dt)
         if (!isReduced) {
-            heard += (loudness - heard) * min(1.0, dt * HEARS)
-            if (state == State.LISTENING) {
-                // Each sound lifts the water at the microphone, and the columns carry it along the bar.
-                val ripple = sin(2 * PI * clock.now * 1000 / turn.voice.rippleMs)
-                val high = turn.voice.steady + (1 - turn.voice.steady) * ripple
-                surface.drive(inBox(width - BUTTON), turn.voice.loud * heard * high)
-            }
             surface.step(dt)
             pushWalls()
         }
@@ -540,14 +499,6 @@ class WaveBar(private val random: Random = Random.Default) {
     /** How often the crest has turned round at an end. */
     val beats get() = (moment().time * 1000 / turn.wave.crossingMs).toInt()
 
-    /** How much of its color of work the wave has. */
-    val worked get() = if (state == State.THINKING) max(moment().energy, tint.value) else tint.value
-
-    /** In the circle of this radius around the button, the wave has that color as well. */
-    val flooded get() = hypot(width - BUTTON, height) * flood.value
-    val floodX get() = width - BUTTON
-    val flow get() = flood.value
-
     /** The surface from wall to wall, as places next to each other. */
     internal inline fun traceSurface(point: (x: Float, y: Float) -> Unit) {
         val moment = moment()
@@ -560,9 +511,6 @@ class WaveBar(private val random: Random = Random.Default) {
 
     private companion object {
         const val CORNER = 40.0
-
-        /** The middle of the button with the microphone, from the right. */
-        const val BUTTON = 40.0
 
         // Parts of the face: how far its middle is above the edge that it looks over, where the surface feels it on its
         // way in and on its way out, and where all of it is above the edge.
@@ -582,9 +530,6 @@ class WaveBar(private val random: Random = Random.Default) {
 
         /** The part of what comes to meet the face by which the middle goes up. */
         const val CATCH_RISE = 0.3
-
-        /** How fast the wave follows a voice, in 1/s. */
-        const val HEARS = 14.0
 
         const val PART = 1.0 / 120
         const val LONGEST = 0.1

@@ -79,15 +79,13 @@ struct ListenerTests {
         #expect(condition(), "\(what), got \(log.events)")
     }
 
-    private var whats: [HoldEvent.What] {
-        log.events.map(\.what).filter { if case .level = $0 { false } else { true } }
-    }
+    private var whats: [HoldEvent.What] { log.events.map(\.what) }
 
     private let start = ContinuousClock.now
 
     @Test func wordsMakeItSpeechAtOnce() async throws {
         let listener = listener("Do I need an umbrella?")
-        listener.begin(isKey: true, at: start) { log.events.append($0) }
+        listener.begin(at: start) { log.events.append($0) }
         #expect(whats == [.down])
         source.give(.samples([1000, -1000]))
         source.give(.samples([1000, -1000]))
@@ -107,7 +105,7 @@ struct ListenerTests {
 
     @Test func aShortOneIsATapWhateverWasHeard() async throws {
         let listener = listener("And")
-        listener.begin(isKey: true, at: start) { log.events.append($0) }
+        listener.begin(at: start) { log.events.append($0) }
         try await wait("listening") { log.ears[0].state.withLock { $0.words != nil } }
         log.ears[0].say("And")
         try await wait("words") { whats.count == 2 }
@@ -120,7 +118,7 @@ struct ListenerTests {
 
     @Test func aLongOneWithoutAWordIsATap() async throws {
         let listener = listener("")
-        listener.begin(isKey: true, at: start) { log.events.append($0) }
+        listener.begin(at: start) { log.events.append($0) }
         listener.end(at: start + .milliseconds(900))
         try await wait("verdict") { whats.last == .up(.tap) }
         try await Task.sleep(for: .milliseconds(20))
@@ -130,22 +128,15 @@ struct ListenerTests {
     /// The last words come only when the recogniser is done.
     @Test func wordsThatComeAtTheEndMakeItSpeechToo() async throws {
         let listener = listener("Stop.")
-        listener.begin(isKey: true, at: start) { log.events.append($0) }
+        listener.begin(at: start) { log.events.append($0) }
         listener.end(at: start + .milliseconds(400))
         try await wait("text") { whats.last == .text("Stop.") }
         #expect(whats == [.down, .up(.speech), .text("Stop.")])
     }
 
-    @Test func dictationIsNeverATap() async throws {
-        let listener = listener("")
-        listener.begin(isKey: false, at: start) { log.events.append($0) }
-        listener.end(at: start + .milliseconds(100))
-        try await wait("text") { whats == [.down, .up(.speech), .text("")] }
-    }
-
     @Test func cancelledWordsGoNowhere() async throws {
         let listener = listener("Forget it")
-        listener.begin(isKey: true, at: start) { log.events.append($0) }
+        listener.begin(at: start) { log.events.append($0) }
         listener.cancel()
         listener.cancel()
         listener.end()
@@ -156,7 +147,7 @@ struct ListenerTests {
 
     @Test func aMicrophoneThatDoesNotOpenIsAFailure() async throws {
         let listener = listener("")
-        listener.begin(isKey: true) { log.events.append($0) }
+        listener.begin { log.events.append($0) }
         source.give(.failed)
         try await wait("failure") { whats == [.down, .failed(.microphone)] }
         #expect(!listener.isListening && !source.isOn)
@@ -169,7 +160,7 @@ struct ListenerTests {
         let listener = listener("")
         // It begins in a minute, so that a busy computer does not make it a long one.
         let began = ContinuousClock.now + .seconds(60)
-        listener.begin(isKey: true, at: began) { log.events.append($0) }
+        listener.begin(at: began) { log.events.append($0) }
         source.give(.failed)
         await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
         #expect(whats == [.down])
@@ -179,7 +170,7 @@ struct ListenerTests {
 
     @Test func aRecogniserThatFailsSaysSoAndTheNextHoldGetsANewOne() async throws {
         let listener = listener(nil)
-        listener.begin(isKey: true, at: start) { log.events.append($0) }
+        listener.begin(at: start) { log.events.append($0) }
         listener.end(at: start + .seconds(1))
         try await wait("failure") { whats == [.down, .failed(.transcription)] }
         try await wait("a new one") { log.ears.count == 2 }
@@ -187,16 +178,16 @@ struct ListenerTests {
 
     @Test func itEndsByItselfAndSendsWhatWasSaid() async throws {
         let listener = listener("A long story")
-        listener.begin(isKey: true, longest: .milliseconds(400)) { log.events.append($0) }
+        listener.begin(longest: .milliseconds(400)) { log.events.append($0) }
         try await wait("text") { whats.last == .text("A long story") }
         #expect(!source.isOn)
     }
 
-    /// The button in the composer is on, and somebody holds the key.
+    /// The release of the first was missed.
     @Test func aSecondOneEndsTheFirstWithItsWords() async throws {
         let listener = listener("One")
-        listener.begin(isKey: false, at: start) { log.events.append($0) }
-        listener.begin(isKey: true, at: start + .seconds(1)) { log.events.append($0) }
+        listener.begin(at: start) { log.events.append($0) }
+        listener.begin(at: start + .seconds(1)) { log.events.append($0) }
         #expect(source.isOn)
         try await wait("text of the first") { log.events.contains { $0 == HoldEvent(id: 1, what: .text("One")) } }
         #expect(log.events.contains(HoldEvent(id: 2, what: .down)))

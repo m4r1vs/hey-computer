@@ -114,16 +114,6 @@ struct Columns {
         isAwake = true
     }
 
-    /// Holds a place at a height, for a voice that makes waves.
-    mutating func drive(_ x: Double, height: Double) {
-        for i in near(x, 24) {
-            let part = bell(Double(i) * Self.gap - x, 10)
-            self.height[i] = mix(self.height[i], height, part)
-            speed[i] *= 1 - part
-        }
-        isAwake = true
-    }
-
     mutating func calm() {
         height = .init(repeating: 0, count: Self.count)
         speed = height

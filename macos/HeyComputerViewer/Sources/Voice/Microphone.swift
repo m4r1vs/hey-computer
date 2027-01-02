@@ -67,7 +67,12 @@ public final class Microphone: SoundSource, @unchecked Sendable {
     }
 
     private func ready() throws -> AVAudioEngine {
-        if let engine { return engine }
+        if let engine {
+            // After another microphone was chosen, it may not have said so yet, and ends the app if it is asked to listen.
+            let input = engine.inputNode
+            if input.inputFormat(forBus: 0).sampleRate == input.outputFormat(forBus: 0).sampleRate { return engine }
+            drop()
+        }
         guard Self.isAllowed else { throw NoInput() }
         let engine = AVAudioEngine()
         guard engine.inputNode.outputFormat(forBus: 0).sampleRate > 0 else { throw NoInput() }

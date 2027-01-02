@@ -40,7 +40,6 @@ import io.github.m4r1vs.heycomputer.wire.TurnRecord
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
 import io.github.m4r1vs.heycomputer.wire.WidgetSpec
 import java.io.IOException
-import kotlin.math.sin
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
@@ -48,7 +47,6 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 internal class MainReference(
@@ -119,7 +117,7 @@ internal class ReferenceBackend(
     override suspend fun answerQuestion(conversationId: Long, answer: String): Result<Unit> =
         question?.answer() ?: failure()
 
-    override suspend fun queueFollowUp(text: String, source: InputSource, replyToTurnId: Long): Result<Long> {
+    override suspend fun queueFollowUp(text: String, replyToTurnId: Long): Result<Long> {
         delay(300)
         val id = 400L + text.length
         activeTurn.update { it?.copy(waiting = it.waiting + waiting(id, text)) }
@@ -235,11 +233,7 @@ internal class ReferenceBackend(
     private fun <T> failure(): Result<T> = Result.failure(IOException("Cannot reach api.hc.example.com"))
 }
 
-/** Hears [partial] and goes on listening, or reports [error]. */
-private class ReferenceSpeech(
-    private val partial: String = "",
-    private val error: String? = null,
-) : SpeechController {
+private class ReferenceSpeech : SpeechController {
     override suspend fun checkSupport(preferredLanguageTag: String?) = SpeechSupportStatus(
         available = true,
         installedLanguages = listOf("en-US"),
@@ -253,7 +247,7 @@ private class ReferenceSpeech(
         languageTag: String,
         switchLanguages: List<String>,
         onEvent: (SpeechEvent) -> Unit,
-    ) = onEvent(error?.let { SpeechEvent.Unavailable(it) } ?: SpeechEvent.PartialResult(partial))
+    ) = Unit
 
     override fun downloadModel(languageTag: String, onEvent: (SpeechEvent) -> Unit) =
         onEvent(SpeechEvent.ModelDownloading(languageTag, progressPercent = 42))
@@ -645,22 +639,6 @@ internal fun mainViews(): Map<String, MainReference> {
                 history = listOf(FAILED_LAST),
             ),
         ),
-        "thread-dictation" to thread(
-            ReferenceBackend(active = emptyList()),
-            ReferenceSpeech(partial = "And what if it rains in the"),
-        ),
-        "thread-speaking" to thread(
-            ReferenceBackend(active = emptyList()),
-            SpokenSpeech(MainScope(), "And what if it rains in the morning, is there a bus that gets me there before ten"),
-        ),
-        "thread-speaking-failed" to thread(
-            ReferenceBackend(active = emptyList()),
-            SpokenSpeech(MainScope(), "And what if", "On-device speech recognition is not available on this device."),
-        ),
-        "thread-mic-error" to thread(
-            ReferenceBackend(active = emptyList()),
-            ReferenceSpeech(error = "On-device speech recognition is not available."),
-        ),
         "thread-markdown" to thread(
             ReferenceBackend(
                 active = emptyList(),
@@ -715,17 +693,16 @@ private val STREAMING = OverlayUiState.Streaming(
 )
 
 internal val OVERLAYS: Map<String, OverlayUiState> = mapOf(
-    "overlay-listening" to OverlayUiState.Listening(isReady = true, rmsDb = 2f),
+    "overlay-listening" to OverlayUiState.Listening(isReady = true),
     "overlay-hearing" to OverlayUiState.Listening(
         partialText = "When does the next train to the office",
         isReady = true,
-        rmsDb = 8f,
         replyToTurnId = THREAD,
     ),
     "overlay-typing" to OverlayUiState.Editing(
         draftText = "When does the next train to the office leave",
         replyToTurnId = THREAD,
-        infoBanner = "Didn't catch that — tap mic or type",
+        infoBanner = "Didn't catch that — type it instead",
     ),
     "overlay-streaming" to STREAMING,
     "overlay-question" to STREAMING.copy(streamedMarkdown = "", pendingQuestion = question(QuestionKind.YES_NO)),
@@ -1112,12 +1089,9 @@ internal class OrbDemoBackend(
 }
 
 /**
- * Calm mock speech controller for `overlay-orb-demo`: stays gently listening with low ambient RMS
- * wobble and never auto-submits synthetic transcripts while the user tests orb gestures.
+ * For `overlay-orb-demo`: listens and never hears anything while the user tests orb gestures.
  */
-internal class CalmDemoSpeech(private val scope: CoroutineScope) : SpeechController {
-    private var ambientJob: Job? = null
-
+internal class CalmDemoSpeech : SpeechController {
     override suspend fun checkSupport(preferredLanguageTag: String?) = SpeechSupportStatus(
         available = true,
         installedLanguages = listOf("en-US"),
@@ -1133,34 +1107,11 @@ internal class CalmDemoSpeech(private val scope: CoroutineScope) : SpeechControl
         languageTag: String,
         switchLanguages: List<String>,
         onEvent: (SpeechEvent) -> Unit,
-    ) {
-        ambientJob?.cancel()
-        onEvent(SpeechEvent.Ready)
-        ambientJob = scope.launch {
-            var tick = 0
-            while (isActive) {
-                val rms = 1.2f + 1.8f * sin(tick * 0.45f)
-                onEvent(SpeechEvent.RmsChanged(rms))
-                tick++
-                delay(120L)
-            }
-        }
-    }
+    ) = onEvent(SpeechEvent.Ready)
 
     override fun downloadModel(languageTag: String, onEvent: (SpeechEvent) -> Unit) = Unit
 
-    override fun stopListening() {
-        ambientJob?.cancel()
-        ambientJob = null
-    }
-
-    override fun cancelListening() {
-        ambientJob?.cancel()
-        ambientJob = null
-    }
-
-    override fun release() {
-        ambientJob?.cancel()
-        ambientJob = null
-    }
+    override fun stopListening() = Unit
+    override fun cancelListening() = Unit
+    override fun release() = Unit
 }

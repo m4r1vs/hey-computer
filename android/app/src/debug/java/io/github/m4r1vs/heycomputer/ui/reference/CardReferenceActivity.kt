@@ -102,7 +102,6 @@ class CardReferenceActivity : ComponentActivity() {
                 changes.messageOf(text)
                 text = ""
             },
-            onDictate = {},
             changes = composerChanges(changes, text),
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
         )

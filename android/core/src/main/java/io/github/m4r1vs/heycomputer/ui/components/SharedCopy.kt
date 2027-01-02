@@ -117,8 +117,6 @@ data class SharedCopy(
     data class Composer(
         val send: String,
         val stop: String,
-        val dictate: String,
-        val stopDictating: String,
         val listening: String,
         val nothingHeard: String,
         val queue: String,

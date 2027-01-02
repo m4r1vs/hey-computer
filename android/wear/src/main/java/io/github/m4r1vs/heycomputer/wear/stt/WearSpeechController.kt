@@ -18,7 +18,6 @@ private const val POSSIBLY_COMPLETE_SILENCE_MS = 1_600L
 
 sealed interface WearSpeechEvent {
     data object Ready : WearSpeechEvent
-    data class RmsChanged(val rmsDb: Float) : WearSpeechEvent
     data class Partial(val text: String) : WearSpeechEvent
     data class Final(val text: String) : WearSpeechEvent
     data object NoMatch : WearSpeechEvent
@@ -113,8 +112,7 @@ class WearSpeechController(context: Context) {
 
                     override fun onBeginningOfSpeech() = Unit
 
-                    override fun onRmsChanged(rmsdB: Float) =
-                        emit(sessionId, WearSpeechEvent.RmsChanged(rmsdB))
+                    override fun onRmsChanged(rmsdB: Float) = Unit
 
                     override fun onBufferReceived(buffer: ByteArray?) = Unit
 

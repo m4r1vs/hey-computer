@@ -20,7 +20,6 @@ import io.github.m4r1vs.heycomputer.data.EnrollmentState
 import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
 import io.github.m4r1vs.heycomputer.data.LoadedTurns
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
-import io.github.m4r1vs.heycomputer.stt.OnDeviceSpeechController
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.main.MainScreens
 import io.github.m4r1vs.heycomputer.ui.main.filterActiveThreads
@@ -55,7 +54,6 @@ class ScreensGalleryActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val speech = OnDeviceSpeechController(applicationContext)
         setContent {
             HeyComputerTheme {
                 Surface(Modifier.fillMaxSize()) {
@@ -69,12 +67,9 @@ class ScreensGalleryActivity : ComponentActivity() {
                         route = route ?: MainRoute.Conversations,
                         onRoute = { if (it != MainRoute.Setup) route = it },
                         repository = GalleryBackend,
-                        speechController = speech,
                         enrollmentState = enrollment,
                         connectionState = connection,
                         isResumed = lifecycle.isAtLeast(Lifecycle.State.RESUMED),
-                        hasMicPermission = false,
-                        onRequestMicPermission = {},
                         haptics = NoOpHapticsPlayer,
                         setup = {},
                     )

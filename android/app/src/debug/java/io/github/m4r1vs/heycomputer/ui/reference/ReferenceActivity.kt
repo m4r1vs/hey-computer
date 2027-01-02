@@ -36,7 +36,6 @@ import io.github.m4r1vs.heycomputer.ui.overlay.AssistantOverlayRoot
 import io.github.m4r1vs.heycomputer.ui.theme.HeyComputerTheme
 import io.github.m4r1vs.heycomputer.widget.CardInputs
 import io.github.m4r1vs.heycomputer.widget.CardPhotos
-import io.github.m4r1vs.heycomputer.wire.WidgetSpec
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.flow.MutableStateFlow
 
@@ -114,7 +113,6 @@ class OverlayReferenceActivity : ComponentActivity() {
 
         val inputs = tickedBrief(assets, intent.getIntExtra("ticks", 0))
         val photos = referencePhotos(intent)
-        var kept: Pair<Long, List<WidgetSpec>>? = null
         var state by mutableStateOf(requireNotNull(OVERLAYS[name] ?: briefOverlay(assets, name) ?: designedOverlay(assets, name)) { "No overlay \"$name\"" })
         setContent {
             HeyComputerTheme {
@@ -128,12 +126,7 @@ class OverlayReferenceActivity : ComponentActivity() {
                     onDraftChanged = { state = OverlayUiState.Editing(it) },
                     onSubmitTyped = { state = OVERLAYS.getValue("overlay-streaming") },
                     onCardPrompt = { state = OVERLAYS.getValue("overlay-streaming") },
-                    onStartFollowUpVoice = { turnId, _ ->
-                        kept = state.answerWithCards(kept)
-                        state = (OVERLAYS.getValue("overlay-hearing") as OverlayUiState.Listening).copy(replyToTurnId = turnId)
-                    },
                     onSwitchToTyping = { state = OverlayUiState.Editing() },
-                    onStartVoiceFromEditing = { state = OverlayUiState.Listening() },
                     onAnswerQuestion = {},
                     onCancelTurn = { state = OVERLAYS.getValue("overlay-answer") },
                     onRetry = {},
@@ -145,7 +138,7 @@ class OverlayReferenceActivity : ComponentActivity() {
                     cardInputs = inputs,
                     cardActions = referenceActions(),
                     cardPhotos = photos,
-                    answerWithCards = state.answerWithCards(kept),
+                    answerWithCards = state.answerWithCards(kept = null),
                 )
             }
         }
@@ -168,7 +161,7 @@ class OverlayReferenceActivity : ComponentActivity() {
         backend.script = script
         if (isAsking) backend.ask("And if I take the bike instead, when do I have to leave?", script.orEmpty())
         val speech = intent.getStringExtra("say")?.let { SpokenSpeech(lifecycleScope, it) }
-            ?: CalmDemoSpeech(lifecycleScope)
+            ?: CalmDemoSpeech()
         val haptics = AndroidHapticController(applicationContext) { true }
         val controller = AssistantOverlayController(
             scope = lifecycleScope,
@@ -198,11 +191,7 @@ class OverlayReferenceActivity : ComponentActivity() {
                     onSubmitTyped = { controller.onSubmitTyped(it) },
                     onCardPrompt = { controller.onCardPrompt(it) },
                     answerWithCards = controller.answerWithCards(state),
-                    onStartFollowUpVoice = { turnId, conversationId ->
-                        controller.onStartFollowUpVoice(turnId, conversationId)
-                    },
                     onSwitchToTyping = { controller.onSwitchToTyping() },
-                    onStartVoiceFromEditing = { controller.onStartVoiceFromEditing() },
                     onAnswerQuestion = { controller.onAnswerQuestion(it) },
                     onCancelTurn = { controller.onCancelTurn() },
                     onRetry = { controller.onRetry() },
@@ -289,12 +278,9 @@ private fun MainView(
         route = route,
         onRoute = { route = it },
         repository = backend,
-        speechController = view.speech,
         enrollmentState = enrollment,
         connectionState = connection,
         isResumed = true,
-        hasMicPermission = true,
-        onRequestMicPermission = {},
         haptics = NoOpHapticsPlayer,
         searchRequestToken = initialSearchToken,
         cardInputs = cardInputs,

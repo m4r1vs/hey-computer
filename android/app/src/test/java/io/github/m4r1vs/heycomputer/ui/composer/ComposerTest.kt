@@ -14,13 +14,13 @@ class ComposerTest {
             sendAs = if (isRunning) ComposerAction.QUEUE else ComposerAction.SEND,
             canStop = isRunning,
         )
-        assertEquals(ComposerAction.DICTATE, action())
+        assertEquals(ComposerAction.SEND, action())
         assertEquals(ComposerAction.SEND, action(hasText = true))
         assertEquals(ComposerAction.STOP, action(isRunning = true))
         assertEquals(ComposerAction.QUEUE, action(hasText = true, isRunning = true))
         assertEquals(ComposerAction.HEARD, action(isListening = true, hasText = true, isRunning = true))
         val asked = composerAction(isListening = false, hasText = false, sendAs = ComposerAction.ANSWER, canStop = true)
-        assertEquals(ComposerAction.DICTATE, asked)
+        assertEquals(ComposerAction.ANSWER, asked)
     }
 
     @Test
@@ -48,7 +48,7 @@ class ComposerTest {
     }
 
     @Test
-    fun aDictatedTextIsNotAnEcho() {
+    fun aTextFromElsewhereIsNotAnEcho() {
         val typed = TypedText()
         typed.isNews("when", known = "")
         assertFalse(typed.isEcho("when does it leave"))

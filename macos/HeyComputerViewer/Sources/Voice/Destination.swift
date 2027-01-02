@@ -4,8 +4,8 @@ import Foundation
 public enum Destination: Equatable, Sendable {
     /// It answers the question of this conversation. `inWindow` says on which page it is.
     case answer(conversation: UInt64, inWindow: Bool)
-    /// On with the conversation that is shown there.
-    case conversation(turn: UInt64, inWindow: Bool)
+    /// On with the conversation that the window shows.
+    case conversation(turn: UInt64)
     case new
 
     /// What one of the two places for conversations shows: the window, or the prompt over other apps.
@@ -21,20 +21,10 @@ public enum Destination: Equatable, Sendable {
         }
     }
 
-    /// Of what is said in the prompt itself, and not with the key that works everywhere.
-    public init(from prompt: Place?) {
-        if let question = prompt?.question {
-            self = .answer(conversation: question, inWindow: false)
-        } else if let turn = prompt?.turn {
-            self = .conversation(turn: turn, inWindow: false)
-        } else {
-            self = .new
-        }
-    }
-
     public var isInWindow: Bool {
         switch self {
-        case .answer(_, let inWindow), .conversation(_, let inWindow): inWindow
+        case .answer(_, let inWindow): inWindow
+        case .conversation: true
         case .new: false
         }
     }
@@ -48,7 +38,7 @@ public enum Destination: Equatable, Sendable {
         } else if let question = window?.question {
             self = .answer(conversation: question, inWindow: true)
         } else if let window, window.hasFocus, let turn = window.turn {
-            self = .conversation(turn: turn, inWindow: true)
+            self = .conversation(turn: turn)
         } else {
             self = .new
         }
