@@ -18,8 +18,8 @@ const AGAIN: Duration = Duration::from_secs(2);
 const PATIENCE: Duration = Duration::from_millis(200);
 
 pub enum Feed {
-    /// Somebody listens to the key, or nobody does any more.
-    Connected(bool),
+    /// Nobody listens to the key any more.
+    Lost,
     Hold(HoldEvent),
 }
 
@@ -31,10 +31,9 @@ pub fn listen(socket: PathBuf, tell: UnboundedSender<Feed>) {
     std::thread::spawn(move || {
         while !tell.is_closed() {
             if let Ok(stream) = UnixStream::connect(&socket) {
-                let _ = tell.send(Feed::Connected(true));
                 let ended = follow(stream, &tell);
                 tracing::debug!("the feed of npu-dictate ended: {ended:?}");
-                let _ = tell.send(Feed::Connected(false));
+                let _ = tell.send(Feed::Lost);
             }
             std::thread::sleep(AGAIN);
         }
@@ -58,19 +57,19 @@ fn follow(mut stream: UnixStream, tell: &UnboundedSender<Feed>) -> io::Result<()
     Ok(())
 }
 
-/// Presses the key for somebody who uses the button or Space: `hold`, `stop` or `cancel`.
-pub fn press(request: &'static str) {
+/// Throws the words of this hold away.
+pub fn cancel() {
     let Some(socket) = socket() else { return };
     std::thread::spawn(move || {
         let said = (|| {
             let mut stream = UnixStream::connect(&socket)?;
             stream.set_read_timeout(Some(PATIENCE))?;
-            stream.write_all(format!("{request}\n").as_bytes())?;
+            stream.write_all(b"cancel\n")?;
             let mut said = String::new();
             BufReader::new(stream).read_line(&mut said)?;
             io::Result::Ok(said)
         })();
-        tracing::debug!("npu-dictate {request}: {said:?}");
+        tracing::debug!("npu-dictate cancel: {said:?}");
     });
 }
 

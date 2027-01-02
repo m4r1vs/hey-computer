@@ -16,8 +16,6 @@ pub const REST: f64 = 72.0;
 pub const TEARS_AT: f64 = 0.94;
 /// How long it takes until the neck is gone.
 pub const TEAR_MS: f64 = 280.0;
-/// It trembles in a circle that takes so many seconds.
-pub const FLOAT: f64 = 3.2;
 
 const TIP: f64 = 0.6;
 
@@ -27,10 +25,6 @@ pub struct Drop {
     pub out: f64,
     /// How far it has torn off.
     pub torn: f64,
-    /// Loudness: the ball trembles and grows with it.
-    pub level: f64,
-    /// Of the trembling, in radians.
-    pub phase: f64,
     /// Its middle, from the left of the screen.
     pub at: f64,
 }
@@ -84,18 +78,15 @@ impl Drop {
             });
             add(down.chain(up).collect());
         }
-        let (torn, level, phase) = (self.torn, self.level, self.phase);
         let ball = (0..160).map(|i| {
             let angle = TAU * f64::from(i) / 160.0;
-            let ripple = (2.0 * angle + phase * 2.0).sin() * (0.012 + 0.035 * level)
-                + (3.0 * angle - phase * 3.0).sin() * (0.008 + 0.03 * level);
             let from_tip = angle.min(TAU - angle) / TIP;
             let tip = if from_tip < 1.0 {
-                (1.0 - from_tip).powi(2) * (1.0 - within(torn, 0.0, 0.9))
+                (1.0 - from_tip).powi(2) * (1.0 - within(self.torn, 0.0, 0.9))
             } else {
                 0.0
             };
-            let reach = BALL * (1.0 + torn * (ripple + 0.14 * level)) + tip * (tears - BALL - last);
+            let reach = BALL + tip * (tears - BALL - last);
             [-reach * angle.sin(), middle - reach * angle.cos()]
         });
         add(ball.collect());

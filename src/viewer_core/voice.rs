@@ -23,10 +23,6 @@ pub enum What {
     Down,
     /// The microphone really runs.
     Open,
-    /// Loudness from 0 to 1, at most 30 times a second.
-    Level {
-        level: f64,
-    },
     /// What will not change any more, and the word that may.
     Words {
         #[serde(rename = "final")]
@@ -134,7 +130,9 @@ mod tests {
     fn every_line_of_the_feed_is_understood() {
         for step in fixture()["feed"].as_array().unwrap() {
             let event: HoldEvent = serde_json::from_value(step["event"].clone()).unwrap();
-            let is_new = step["event"]["event"] == "something new";
+            // Nobody needs the level any more, but an older `npu-dictate` still tells it
+            let is_new = ["something new", "level"].map(Value::from);
+            let is_new = is_new.contains(&step["event"]["event"]);
             assert_eq!(event.what == What::Unknown, is_new, "{}", step["event"]);
         }
     }

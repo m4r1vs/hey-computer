@@ -10,8 +10,8 @@ use serde::Deserialize;
 pub const SPEED: f64 = 2.0;
 
 /// How long something takes that would take `ms`, for those who wait for it.
-pub const fn sped_up(ms: u64) -> u64 {
-    (ms as f64 / SPEED) as u64
+pub const fn sped_up(ms: u32) -> u32 {
+    (ms as f64 / SPEED) as u32
 }
 
 /// Damping ratio (1 does not bounce) and stiffness in 1/s², with a mass of 1.

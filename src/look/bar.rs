@@ -36,8 +36,6 @@ const RISE: f64 = 0.7;
 const FAT: f64 = 0.45;
 /// The part of what comes to meet the face by which the middle goes up.
 const CATCH_RISE: f64 = 0.3;
-/// How fast the wave follows a voice, in 1/s.
-const HEARS: f64 = 14.0;
 
 /// What the conversation of this bar is at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,13 +220,9 @@ pub struct Bar {
     pushed: [f64; 2],
     shoved: bool,
     caught: Spring,
-    flood: Tween,
     tint: Tween,
     drops: Vec<Drop>,
     chance: Chance,
-    loudness: f64,
-    heard: f64,
-    told: (f64, f64),
 
     /// Under the edge lies the upper edge of the bar, or of a sheet above it:
     /// where it is now, and where it will be. Up is less.
@@ -273,13 +267,9 @@ impl Bar {
             pushed: [0.0; 2],
             shoved: false,
             caught: Spring::new([0.0], springs.mood, 0.02),
-            flood: Tween::new([0.0], standard),
             tint: Tween::new([0.0], standard),
             drops: Vec::new(),
             chance: Chance::new(seed),
-            loudness: 0.0,
-            heard: 0.0,
-            told: (0.0, 0.0),
             line: [0.0; 2],
             phase: Phase::Seat,
             began: 0.0,
@@ -348,7 +338,6 @@ impl Bar {
             self.pushed = [0.0; 2];
             self.caught.jump([0.0]);
             self.tint.jump(self.tint.target());
-            self.flood.jump(self.flood.target());
         }
         self.express();
         self.settle();
@@ -361,11 +350,6 @@ impl Bar {
         let turn = data::turn();
         let from = std::mem::replace(&mut self.state, state);
         self.later = None;
-        let (flooded, ms) = match state {
-            State::Listening => (1.0, turn.voice.flood_ms),
-            _ => (0.0, turn.voice.ebb_ms),
-        };
-        self.flood.go([flooded], ms, self.reduced);
         self.surface.damping = match state {
             State::Stopped => turn.vessel.stopped,
             _ => turn.vessel.damping,
@@ -376,9 +360,6 @@ impl Bar {
             (0.0, turn.tones.rest_ms)
         };
         self.tint.go([worked], ms, self.reduced);
-        if state != State::Listening {
-            self.loudness = 0.0;
-        }
         self.stir();
         // A short answer is over before the face is on its seat
         if from == State::Thinking {
@@ -416,19 +397,8 @@ impl Bar {
         self.hop.kick([-data::face().jump.hop], self.reduced);
     }
 
-    /// The voice, from 0 to 1, as often as there is a level.
-    pub fn hear(&mut self, level: f64) {
-        self.loudness = level.clamp(0.0, 1.0);
-        // Its own springs make fifteen times a second smooth
-        let (at, told) = self.told;
-        let now = self.clock.now();
-        if self.state == State::Listening && now - at > 0.066 && (self.loudness - told).abs() > 0.02
-        {
-            self.told = (now, self.loudness);
-            self.face.set_level(self.loudness);
-        }
-        self.stir();
-    }
+    /// Nobody needs the voice any more.
+    pub fn hear(&mut self, _: f64) {}
 
     /// What the face looks at in the states typing, question and answer: the
     /// caret, the question, the answer.
@@ -452,8 +422,7 @@ impl Bar {
             self.clock.drift();
         }
         let after = data::turn().flow.still_after_ms / 1000.0;
-        let rests = !self.works() && self.state != State::Listening;
-        self.still_due = (rests && !self.reduced).then(|| self.clock.now() + after);
+        self.still_due = (!self.works() && !self.reduced).then(|| self.clock.now() + after);
     }
 
     /// The edge that the face looks over is so many pixels above the bar, and
@@ -513,9 +482,6 @@ impl Bar {
         let life = &data::face().life;
         let now = self.clock.now();
         let face = &mut self.face;
-        if self.state != State::Listening {
-            face.set_level(0.0);
-        }
         match self.state {
             State::Rest => {
                 face.set_mood(Mood::Calm);
@@ -568,7 +534,6 @@ impl Bar {
                 }
             }
             Phase::Dive => {
-                self.face.set_level(0.0);
                 self.face.set_mood(Mood::Braced);
                 self.face.look_at(Some(Look::Toward(0.6, 0.5)));
                 self.caught
@@ -780,10 +745,6 @@ impl Bar {
         x * BOX[0] / self.shape.width
     }
 
-    fn button(&self) -> f64 {
-        self.shape.width - self.shape.button
-    }
-
     /// How high the bar is for the wave: a field with many lines is not filled
     /// any higher.
     fn filled(&self) -> f64 {
@@ -791,14 +752,8 @@ impl Bar {
     }
 
     /// The ribbon at this moment, whose lift is measured in pixels of the bar.
-    /// While it listens the crest sits at the microphone.
     fn moment(&self) -> Moment {
         let mut moment = self.clock.moment();
-        let wet = self.flood.now();
-        if wet > 0.001 {
-            moment.crest = lerp(moment.crest, self.in_box(self.button()), wet);
-            moment.energy = moment.energy.max(wet * (0.3 + 0.7 * self.heard));
-        }
         moment.lift *= BOX[1] / self.filled();
         moment
     }
@@ -877,15 +832,10 @@ impl Bar {
     /// A wall gives way under the wave that stands at it.
     fn push_walls(&mut self) {
         let look = &data::turn().vessel;
-        let soft = if self.state == State::Listening {
-            look.listening
-        } else {
-            1.0
-        };
         let want = self
             .surface
             .ends()
-            .map(|high| (soft * look.most * (look.give * high / look.most).tanh()).max(look.least));
+            .map(|high| (look.most * (look.give * high / look.most).tanh()).max(look.least));
         let apart = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs().max((a[1] - b[1]).abs());
         // A spring that is told its goal again stays awake
         if apart(want, self.pushed) > 0.02 || (!self.surface.awake && self.pushed != want) {
@@ -901,7 +851,6 @@ impl Bar {
         !self.drops.is_empty()
             || self.shoved
             || self.caught.moving()
-            || self.flood.moving()
             || matches!(self.phase, Phase::Dive | Phase::Rise)
             || (self.phase == Phase::Under && !self.dives())
             || self.hop.moving()
@@ -909,11 +858,7 @@ impl Bar {
     }
 
     fn lively(&self) -> bool {
-        self.clock.lively()
-            || self.surface.awake
-            || self.give.moving()
-            || self.tint.moving()
-            || self.state == State::Listening
+        self.clock.lively() || self.surface.awake || self.give.moving() || self.tint.moving()
     }
 
     fn next_due(&self) -> Option<f64> {
@@ -976,21 +921,10 @@ impl Bar {
         }
         // The walls and the color go with the wave, which keeps its own pace
         self.give.step(dt / SPEED);
-        self.flood.step(dt / SPEED);
         self.tint.step(dt / SPEED);
         self.face.step(dt);
         if !self.reduced {
             self.surface.step(dt);
-            let voice = &data::turn().voice;
-            self.heard += (self.loudness - self.heard) * (dt * HEARS).min(1.0);
-            if self.state == State::Listening {
-                // Each sound lifts the matter at the microphone, and the columns
-                // carry it along the bar
-                let ripple = (TAU * self.clock.now() * 1000.0 / voice.ripple_ms).sin();
-                let high = voice.steady + (1.0 - voice.steady) * ripple;
-                let at = self.in_box(self.button());
-                self.surface.drive(at, voice.loud * self.heard * high);
-            }
             for [x, radius] in hits {
                 self.surface.lift(self.in_box(x), 8.0, -0.9 * radius);
             }
@@ -1018,13 +952,11 @@ impl Bar {
             left,
             right,
         };
-        let wet = self.flood.now();
         let mut worked = self.tint.now();
         if self.works() {
             worked = worked.max(self.clock.moment().energy);
         }
         let tone = tones.rest.mix(tones.work, worked);
-        let button = self.button();
         let mut drops = Path::default();
         for drop in &self.drops {
             let m = Affine::IDENTITY.shift(drop.at[0], drop.at[1]);
@@ -1034,15 +966,11 @@ impl Bar {
             walls,
             bar: tones.bar,
             drops,
-            drop: tone.mix(tones.work, wet),
+            drop: tone,
             face: self.face_picture(),
             wave: self.wave(),
             tone,
-            flood: (wet > 0.001).then(|| Flood {
-                middle: [button, height / 2.0],
-                radius: button.max(width - button).hypot(height) * wet,
-                tone: tones.work,
-            }),
+            flood: None,
         })
     }
 

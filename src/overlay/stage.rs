@@ -264,8 +264,6 @@ mod imp {
         /// It comes up in the drop from under the wave.
         pub(super) under: Cell<bool>,
         pub(super) behind: Cell<bool>,
-        pub(super) level: Cell<f64>,
-        pub(super) float: Cell<f64>,
         pub(super) holds: Cell<bool>,
         pub(super) heard: RefCell<Option<Words>>,
         pub(super) asked: RefCell<Option<Asked>>,
@@ -353,9 +351,9 @@ impl Stage {
     // ---- Time ----------------------------------------------------------------
 
     /// Calls `then` later, if nothing else has begun until then.
-    pub fn after(&self, ms: u64, then: impl FnOnce() + 'static) {
+    pub fn after(&self, ms: u32, then: impl FnOnce() + 'static) {
         let (run, weak) = (self.imp().run.get(), self.downgrade());
-        glib::timeout_add_local_once(Duration::from_millis(ms), move || {
+        glib::timeout_add_local_once(Duration::from_millis(ms.into()), move || {
             if weak
                 .upgrade()
                 .is_some_and(|stage| stage.imp().run.get() == run)
@@ -406,9 +404,6 @@ impl Stage {
             }
             motion.moving()
         };
-        if imp.holds.get() {
-            imp.float.set(imp.float.get() + dt * TAU / edge::FLOAT);
-        }
         let landed = imp.flight.borrow_mut().as_mut().is_some_and(|flight| {
             flight.passed += dt * SPEED;
             flight.passed >= flight.time
@@ -427,7 +422,7 @@ impl Stage {
         self.queue_allocate();
         self.queue_draw();
         self.tell();
-        moving || imp.holds.get() || imp.flight.borrow().is_some()
+        moving || imp.flight.borrow().is_some()
     }
 
     /// Calls those whose moment has come.
@@ -462,7 +457,6 @@ impl Stage {
         let imp = self.imp();
         self.calm();
         imp.holds.set(true);
-        imp.level.set(0.0);
         imp.asked.take();
         imp.past.take();
         imp.heard.take();
@@ -483,12 +477,6 @@ impl Stage {
     /// The key is up, or the words are thrown away.
     pub fn let_go(&self) {
         self.imp().holds.set(false);
-        self.imp().level.set(0.0);
-    }
-
-    /// How loud the voice is.
-    pub fn hear(&self, level: f64) {
-        self.imp().level.set(level);
     }
 
     /// The words so far. `live` may still change.
@@ -1016,7 +1004,7 @@ impl Stage {
         let home = [body.x + BALL, body.y + high / 2.0];
         let mut flight = imp.flight.borrow_mut();
         let Some(flight) = flight.as_mut() else {
-            let mut size = IN_DROP * (1.0 + 0.12 * imp.level.get());
+            let mut size = IN_DROP;
             if imp.under.get() {
                 size *= (1.0 - smooth(0.05, 0.6, part)).max(0.001);
             }
@@ -1168,8 +1156,6 @@ impl Stage {
             Drop {
                 out: motion.out.now().clamp(0.0, 1.3),
                 torn: motion.torn.now(),
-                level: imp.level.get(),
-                phase: imp.float.get(),
                 at: body.x + BALL,
             }
             .draw(&mut drop);

@@ -13,7 +13,7 @@ use crate::viewer::composer::ActButton;
 use crate::viewer::wave::{Fitting, WaveBar};
 
 /// How long a line rolls.
-const ROLL_MS: u32 = sped_up(300) as u32;
+const ROLL_MS: u32 = sped_up(300);
 
 #[derive(Clone)]
 pub struct Field {

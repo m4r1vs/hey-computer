@@ -11,10 +11,6 @@ window.hc-ask-window { background: transparent; }
 .hc-ask .hc-step { font-size: 20px; font-weight: 500; color: var(--on-primary-container); font-feature-settings: "tnum"; }
 .hc-ask-hint { font-size: 15px; font-weight: 500; color: alpha(var(--on-primary-container), 0.75); }
 
-/* On this bar the color of the app's microphone would not be seen */
-.hc-ask-window .hc-act.hc-dictates blob { color: var(--primary); }
-.hc-ask-window .hc-act.hc-dictates sign { color: var(--on-primary); }
-
 /* Of the whole window in the app, of a panel here */
 .hc-column.hc-ask-answer { padding: 20px 28px; }
 .hc-ask-answer .hc-turn-card { margin-bottom: 0; }
