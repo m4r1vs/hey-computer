@@ -7,17 +7,19 @@
 
 use std::cell::Cell;
 
+use crate::look::motion::Kind;
 use gtk4::{glib, prelude::*};
-
-/// Stiffness and damping ratio.
-pub type Kind = (f64, f64);
 
 /// Material 3, expressive: small things, larger ones, and fades, which never
 /// go too far.
-pub const FAST: Kind = (800.0, 0.6);
-pub const DEFAULT: Kind = (380.0, 0.8);
-pub const EFFECTS: Kind = (1600.0, 1.0);
-pub const SCROLL: Kind = (800.0, 1.0);
+pub const FAST: Kind = kind(0.6, 800.0);
+pub const DEFAULT: Kind = kind(0.8, 380.0);
+pub const EFFECTS: Kind = kind(1.0, 1600.0);
+pub const SCROLL: Kind = kind(1.0, 800.0);
+
+const fn kind(damping: f64, stiffness: f64) -> Kind {
+    Kind { damping, stiffness }
+}
 
 pub fn animated() -> bool {
     gtk4::Settings::default().is_none_or(|settings| settings.is_gtk_enable_animations())
@@ -67,25 +69,12 @@ impl Spring {
     /// The exact solution, so that a late frame does not change the curve.
     /// Says whether it still moves.
     pub fn step(&mut self, dt: f64) -> bool {
-        let (stiffness, ratio) = self.kind;
-        let w = stiffness.sqrt();
-        let (d, v) = (self.value - self.target, self.speed);
-        let e = (-ratio * w * dt).exp();
-        let (d2, v2) = if ratio < 1.0 {
-            let wd = w * (1.0 - ratio * ratio).sqrt();
-            let b = (v + ratio * w * d) / wd;
-            let (sin, cos) = (wd * dt).sin_cos();
-            let x = e * (d * cos + b * sin);
-            (x, e * (b * wd * cos - d * wd * sin) - ratio * w * x)
-        } else {
-            let b = v + w * d;
-            (e * (d + b * dt), e * (b - w * (d + b * dt)))
-        };
-        if d2.abs() < 0.001 && v2.abs() < 0.01 {
+        let (d, v) = self.kind.step(self.value - self.target, self.speed, dt);
+        if d.abs() < 0.001 && v.abs() < 0.01 {
             self.jump(self.target);
             return false;
         }
-        (self.value, self.speed) = (self.target + d2, v2);
+        (self.value, self.speed) = (self.target + d, v);
         true
     }
 }

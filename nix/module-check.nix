@@ -247,6 +247,8 @@
     };
   };
 
+  withoutSounds = evaluate {speak.sounds = false;};
+
   withSupertonic = evaluate {
     speak = {
       enable = true;
@@ -580,7 +582,6 @@
   menusAll = evaluateWith (shellModule true) {
     menus = {
       wake = ["/bin/true" "bar"];
-      extraSettings.greeting = "hi";
     };
     overlay.hyprctl = "/bin/hyprctl";
   };
@@ -670,6 +671,8 @@
   "the default viewer passes the turn id placeholder";
   assert lib.assertMsg ((settingsOf withMemory).present.speak.voice_only == true)
   "speak defaults to voice_only = true";
+  assert lib.assertMsg (!(settingsOf withoutSounds).present.speak.sounds)
+  "the sounds of the overlay can be switched off without spoken answers";
   assert lib.assertMsg (lib.length (settingsOf full).instructions.skills == 14)
   "fourteen skills with a vault, openhue, and messengerBridge: hyprland-desktop, recall, tmux, schedule, day-plan, defuddle, four from obsidian-skills, openhue, messenger, projects, and coding";
   assert lib.assertMsg (lib.any (lib.hasSuffix "/skills/projects") (settingsOf full).instructions.skills)
@@ -1173,7 +1176,7 @@ in
 
       # The menu starts as it is registered, with its settings, and ends with its window.
       settings=${lib.elemAt (menusOf menusAll).history.run 2}
-      ${pkgs.jq}/bin/jq -e '.program == "${lib.getExe package}" and .greeting == "hi" and .wake == ["/bin/true", "bar"]
+      ${pkgs.jq}/bin/jq -e '.program == "${lib.getExe package}" and .wake == ["/bin/true", "bar"]
         and (.scope | last == "--")' "$settings" > /dev/null
       test -x "$(${pkgs.jq}/bin/jq -r '.scope[0]' "$settings")"
       $hc --config "$(${pkgs.jq}/bin/jq -r .config "$settings")" debug config > /dev/null

@@ -45,7 +45,7 @@ pub fn fill(snapshot: &gtk4::Snapshot, path: &Path, color: Rgba) {
     snapshot.append_fill(&builder.to_path(), gsk::FillRule::Winding, &rgba(color));
 }
 
-pub fn face(snapshot: &gtk4::Snapshot, drawn: &Drawn, body: Rgba, eyes: Rgba) {
+fn face(snapshot: &gtk4::Snapshot, drawn: &Drawn, body: Rgba, eyes: Rgba) {
     fill(snapshot, &drawn.body, body);
     fill(snapshot, &drawn.eyes, eyes);
 }

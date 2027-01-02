@@ -31,16 +31,13 @@
     busy = true;
   };
 
-  settings = (pkgs.formats.json {}).generate "hey-computer-menus.json" (
-    {
-      config = "${config.xdg.configFile."hey-computer/config.toml".source}";
-      program = lib.getExe hc.package;
-      # A program that the menu starts would end with the launcher's service otherwise
-      scope = ["${pkgs.systemd}/bin/systemd-run" "--user" "--scope" "--quiet" "--collect" "--"];
-      inherit (cfg) wake;
-    }
-    // cfg.extraSettings
-  );
+  settings = (pkgs.formats.json {}).generate "hey-computer-menus.json" {
+    config = "${config.xdg.configFile."hey-computer/config.toml".source}";
+    program = lib.getExe hc.package;
+    # A program that the menu starts would end with the launcher's service otherwise
+    scope = ["${pkgs.systemd}/bin/systemd-run" "--user" "--scope" "--quiet" "--collect" "--"];
+    inherit (cfg) wake;
+  };
 in {
   options.programs.hey-computer.menus = {
     enable = mkOption {
@@ -58,12 +55,6 @@ in {
       type = types.listOf types.str;
       default = [];
       description = "Command that runs after the menu changed something, such as a signal for a status bar.";
-    };
-
-    extraSettings = mkOption {
-      type = types.attrs;
-      default = {};
-      description = "More keys for the settings file of the menu (`src/menus/settings.rs`). They replace those from the options above.";
     };
   };
 

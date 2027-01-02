@@ -15,7 +15,6 @@ pub mod actions;
 pub mod cards;
 pub mod composer;
 pub mod external_editor;
-pub mod face;
 pub mod icons;
 pub mod instance;
 pub mod keys;
@@ -3382,6 +3381,11 @@ impl ViewerController {
             transport,
             prompt.clone(),
             conv_id,
+            if is_spoken {
+                InputSource::Voice
+            } else {
+                InputSource::Typed
+            },
             profile,
             project,
             move |res| match res {

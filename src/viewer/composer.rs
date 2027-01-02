@@ -145,7 +145,7 @@ pub struct ActButton {
     words: gtk4::Label,
     job: Rc<Cell<Option<Job>>>,
     angle: Rc<Cell<f64>>,
-    turns: Rc<Cell<bool>>,
+    turning: Rc<Cell<bool>>,
     motion: Rc<Motion>,
 }
 
@@ -169,7 +169,7 @@ impl ActButton {
             .height_request(size)
             .css_classes(["hc-act"])
             .build();
-        Self {
+        let button = Self {
             root,
             large,
             blob,
@@ -177,32 +177,39 @@ impl ActButton {
             words,
             job: Rc::default(),
             angle: Rc::default(),
-            turns: Rc::default(),
+            turning: Rc::default(),
             motion: Rc::new(Motion {
                 wide: Cell::new(Spring::new(f64::from(size), motion::FAST)),
                 clear: Cell::new(Spring::new(1.0, motion::EFFECTS)),
                 running: Cell::new(false),
             }),
-        }
+        };
+        let shown = button.clone();
+        button.blob.connect_map(move |_| shown.turn_on());
+        button
     }
 
-    /// Until it has another job.
+    /// While it stops something and can be seen.
     fn turn_on(&self) {
-        if self.turns.replace(true) {
+        if !self.turns() || self.turning.replace(true) {
             return;
         }
         let button = self.clone();
         glib::timeout_add_local(TURN_EVERY, move || {
-            if !matches!(button.job.get(), Some(Job::Hear | Job::Stop)) {
-                button.turns.set(false);
+            if !button.turns() {
+                button.turning.set(false);
                 return glib::ControlFlow::Break;
             }
-            if button.blob.is_mapped() && motion::animated() {
+            if motion::animated() {
                 button.angle.set(button.angle.get() + TURN);
                 button.blob.turn_by(TURN);
             }
             glib::ControlFlow::Continue
         });
+    }
+
+    fn turns(&self) -> bool {
+        self.blob.is_mapped() && matches!(self.job.get(), Some(Job::Hear | Job::Stop))
     }
 
     /// What it did the last time it was shown.
@@ -223,9 +230,7 @@ impl ActButton {
             .update_property(&[gtk4::accessible::Property::Label(job.says())]);
         self.angle.set(self.angle.get() + JOB_TURN);
         self.blob.become_form(form, self.angle.get());
-        if matches!(job, Job::Hear | Job::Stop) {
-            self.turn_on();
-        }
+        self.turn_on();
         let (mut width, mut clear) = (self.motion.wide.get(), self.motion.clear.get());
         width.go(f64::from(wide));
         if before.is_some_and(|before| before.look(self.large).2 != sign) {

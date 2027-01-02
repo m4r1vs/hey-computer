@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::protocol::InputSource;
 use crate::transport::Transport;
 use anyhow::Result;
 use gtk4::glib;
@@ -180,6 +181,7 @@ pub fn send_queue_prompt_with_transport(
     transport: Transport,
     prompt: String,
     conversation_id: u64,
+    source: InputSource,
     profile: Option<String>,
     project: Option<String>,
     deliver: impl FnOnce(Result<u64>) + 'static,
@@ -189,6 +191,7 @@ pub fn send_queue_prompt_with_transport(
         transport,
         prompt,
         conversation_id,
+        source,
         profile,
         project,
         move |res| {

@@ -15,7 +15,7 @@ pub struct Kind {
 impl Kind {
     /// Where a spring is `dt` seconds later, from its distance to the target
     /// and its speed.
-    pub(super) fn step(self, distance: f64, speed: f64, dt: f64) -> (f64, f64) {
+    pub fn step(self, distance: f64, speed: f64, dt: f64) -> (f64, f64) {
         let Self { damping, stiffness } = self;
         let w = stiffness.sqrt();
         let fade = (-damping * w * dt).exp();

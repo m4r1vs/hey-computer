@@ -2869,19 +2869,22 @@ in {
           kinds = mkIf (cfg.toolIcons.kinds != {}) (mkDefault cfg.toolIcons.kinds);
           commands = mkIf (cfg.toolIcons.commands != {}) (mkDefault cfg.toolIcons.commands);
         };
-        speak = mkIf cfg.speak.enable {
-          enabled = mkDefault cfg.speak.defaultOn;
-          voice_only = mkDefault cfg.speak.voiceOnly;
-          sounds = mkDefault cfg.speak.sounds;
-          media_duck = mkDefault cfg.speak.mediaDuck;
-          command = mkIf (speakCommand != []) (mkDefault speakCommand);
-          command_en = mkIf (speakCommandEn != []) (mkDefault speakCommandEn);
-          command_de = mkIf (speakCommandDe != []) (mkDefault speakCommandDe);
-          earcon_start = mkIf (cfg.speak.earcons.start != []) (mkDefault cfg.speak.earcons.start);
-          earcon_done = mkIf (cfg.speak.earcons.done != []) (mkDefault cfg.speak.earcons.done);
-          earcon_cancel = mkIf (cfg.speak.earcons.cancel != []) (mkDefault cfg.speak.earcons.cancel);
-          pronunciations = mkIf (cfg.speak.pronunciations != {}) (mkDefault cfg.speak.pronunciations);
-        };
+        speak = mkMerge [
+          # The overlay plays them without the rest
+          {sounds = mkDefault cfg.speak.sounds;}
+          (mkIf cfg.speak.enable {
+            enabled = mkDefault cfg.speak.defaultOn;
+            voice_only = mkDefault cfg.speak.voiceOnly;
+            media_duck = mkDefault cfg.speak.mediaDuck;
+            command = mkIf (speakCommand != []) (mkDefault speakCommand);
+            command_en = mkIf (speakCommandEn != []) (mkDefault speakCommandEn);
+            command_de = mkIf (speakCommandDe != []) (mkDefault speakCommandDe);
+            earcon_start = mkIf (cfg.speak.earcons.start != []) (mkDefault cfg.speak.earcons.start);
+            earcon_done = mkIf (cfg.speak.earcons.done != []) (mkDefault cfg.speak.earcons.done);
+            earcon_cancel = mkIf (cfg.speak.earcons.cancel != []) (mkDefault cfg.speak.earcons.cancel);
+            pronunciations = mkIf (cfg.speak.pronunciations != {}) (mkDefault cfg.speak.pronunciations);
+          })
+        ];
       };
       notifications = mkIf cfg.notifications.enable {
         enabled = mkDefault true;

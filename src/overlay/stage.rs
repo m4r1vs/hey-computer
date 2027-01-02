@@ -17,7 +17,7 @@ use wayland_shell_daemon::theme;
 
 use super::edge::{self, BALL, Drop, TEAR_MS, TEARS_AT};
 use crate::look::Rgba;
-use crate::look::bar::{Carried, Phase, State};
+use crate::look::bar::{Carried, Phase};
 use crate::look::motion::{Kind, Spring, Tween, lerp, smooth};
 use crate::look::path::Path;
 use crate::viewer::composer::LARGE;
@@ -830,10 +830,15 @@ impl Stage {
         let settled = part >= 1.0;
         let corner = [left, field];
 
-        // The face looks over the edge of the answer, which often stands still while the field goes down
+        // The face looks over the edge of the answer, which often stands still while the field goes down.
+        // When it dives, its goal is in the field
         let above = (motion.open.now() + GAP).max(0.0);
-        let jumps = matches!(parts.bar.phase(), Phase::Dive | Phase::Rise);
-        if !motion.open.moving() && !jumps && (above - imp.told.get()).abs() > 0.02 {
+        let follows = match parts.bar.phase() {
+            Phase::Seat => !motion.open.moving(),
+            Phase::Dive | Phase::Under => true,
+            Phase::Rise => false,
+        };
+        if follows && (above - imp.told.get()).abs() > 0.02 {
             self.hang(above);
         }
         if imp.rides.get() {
@@ -954,9 +959,14 @@ impl Stage {
                 [x, y, wide, high].map(|value| value.round() as i32)
             };
             pieces.push(whole(body.x, body.y, body.wide, body.high));
+            let mut edge = body.y;
             if motion.open.now() > 0.5 {
-                pieces.push(whole(self.left(), self.top(), WIDE, motion.open.now()));
+                edge = self.top();
+                pieces.push(whole(self.left(), edge, WIDE, motion.open.now()));
             }
+            // The face can be poked
+            let (x, high) = (self.left() + SEAT - FACE / 2.0, FACE * (0.5 + SUNK));
+            pieces.push(whole(x, edge - high, FACE, high));
         }
         if *imp.region.borrow() == pieces {
             return;
@@ -1207,11 +1217,6 @@ impl Stage {
         let ink = role("on-primary-container").mix(role("on-surface"), tone);
         let scale = lerp(1.0, asked.scale, t);
         write(snapshot, &asked.words.layout, at, scale, ink);
-    }
-
-    /// The state of the wave changes, and the face with it.
-    pub fn set_state(&self, state: State) {
-        self.parts().bar.set_state(state);
     }
 }
 

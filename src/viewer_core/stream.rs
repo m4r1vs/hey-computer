@@ -1016,6 +1016,7 @@ pub async fn queue_prompt_async(
     transport: &Transport,
     prompt: String,
     conversation_id: u64,
+    source: InputSource,
     profile: Option<String>,
     project: Option<String>,
 ) -> Result<u64> {
@@ -1034,7 +1035,7 @@ pub async fn queue_prompt_async(
         profile,
         suppress_token: None,
         attachments: Vec::new(),
-        source: InputSource::Typed,
+        source,
         reply_to: Some(conversation_id),
         interrupt: false,
         thread_hop: 0,
@@ -1057,6 +1058,7 @@ pub fn send_queue_prompt_with_callback(
     transport: Transport,
     prompt: String,
     conversation_id: u64,
+    source: InputSource,
     profile: Option<String>,
     project: Option<String>,
     on_done: impl FnOnce(Result<u64>) + Send + 'static,
@@ -1069,7 +1071,15 @@ pub fn send_queue_prompt_with_callback(
         }
     };
     rt.spawn(async move {
-        let res = queue_prompt_async(&transport, prompt, conversation_id, profile, project).await;
+        let res = queue_prompt_async(
+            &transport,
+            prompt,
+            conversation_id,
+            source,
+            profile,
+            project,
+        )
+        .await;
         on_done(res);
     });
 }

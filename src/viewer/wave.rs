@@ -16,7 +16,6 @@ use crate::look::bar::{Bar, Carried, Phase, Shape, State, Tones};
 use crate::look::face::Look;
 use gtk4::{glib, graphene, prelude::*, subclass::prelude::*};
 
-use super::face::{Pointer, follow, on_reduced, reduced};
 use super::paint::{self, Pose};
 use super::pulse::{self, Lives, Pulse};
 
@@ -168,19 +167,6 @@ impl WaveBar {
         }
     }
 
-    pub fn set_fitting(&self, fitting: Fitting) {
-        self.change(|bar| {
-            let shape = Shape {
-                radius: fitting.radius,
-                face: fitting.face,
-                seat: fitting.seat,
-                button: fitting.button,
-                ..bar.shape()
-            };
-            bar.set_shape(shape);
-        });
-    }
-
     pub fn set_tones(&self, tones: Tones) {
         self.change(|bar| bar.set_tones(tones));
     }
@@ -327,4 +313,87 @@ impl Pushed {
         });
         pushed
     }
+}
+
+/// Whether the desktop wants no motion.
+fn reduced(widget: &impl IsA<gtk4::Widget>) -> bool {
+    !widget.settings().is_gtk_enable_animations()
+}
+
+/// Tells when that changes.
+fn on_reduced<W: IsA<gtk4::Widget>>(widget: &W, then: impl Fn(&W, bool) + 'static) {
+    let weak = widget.downgrade();
+    let settings = widget.settings();
+    let told = settings.connect_gtk_enable_animations_notify(move |settings| {
+        if let Some(widget) = weak.upgrade() {
+            then(&widget, !settings.is_gtk_enable_animations());
+        }
+    });
+    // The settings live longer than any widget
+    let told = RefCell::new(Some(told));
+    widget.connect_destroy(move |_| {
+        if let Some(told) = told.take() {
+            settings.disconnect(told);
+        }
+    });
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Pointer {
+    At(Option<[f64; 2]>),
+    Press([f64; 2]),
+    Release,
+}
+
+/// Reports the pointer on `area` in the coordinates of `widget`.
+fn follow<W: IsA<gtk4::Widget>>(
+    widget: &W,
+    area: &impl IsA<gtk4::Widget>,
+    tell: impl Fn(&W, Pointer) + Clone + 'static,
+) {
+    let place = {
+        let (weak, area) = (widget.downgrade(), area.downgrade());
+        move |x: f64, y: f64| {
+            let (widget, area) = (weak.upgrade()?, area.upgrade()?);
+            let point = gtk4::graphene::Point::new(x as f32, y as f32);
+            let point = area.compute_point(&widget, &point)?;
+            Some((widget, [f64::from(point.x()), f64::from(point.y())]))
+        }
+    };
+    let motion = gtk4::EventControllerMotion::new();
+    motion.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    motion.connect_motion({
+        let (place, tell) = (place.clone(), tell.clone());
+        move |_, x, y| {
+            if let Some((widget, at)) = place(x, y) {
+                tell(&widget, Pointer::At(Some(at)));
+            }
+        }
+    });
+    motion.connect_leave({
+        let (weak, tell) = (widget.downgrade(), tell.clone());
+        move |_| {
+            if let Some(widget) = weak.upgrade() {
+                tell(&widget, Pointer::At(None));
+            }
+        }
+    });
+    area.add_controller(motion);
+    // It never claims the press: what lies under the face still gets it
+    let press = gtk4::GestureClick::new();
+    press.connect_pressed({
+        let tell = tell.clone();
+        move |_, _, x, y| {
+            if let Some((widget, at)) = place(x, y) {
+                tell(&widget, Pointer::Press(at));
+            }
+        }
+    });
+    let weak = widget.downgrade();
+    press.connect_end(move |_, _| {
+        if let Some(widget) = weak.upgrade() {
+            tell(&widget, Pointer::Release);
+        }
+    });
+    area.add_controller(press);
 }
