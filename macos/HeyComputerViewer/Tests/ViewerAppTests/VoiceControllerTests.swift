@@ -2,15 +2,26 @@ import AppKit
 import Foundation
 @testable import HeyComputerViewer
 import os
+import SwiftUI
 @testable import ViewerConversation
+import ViewerLook
 @testable import ViewerShared
 @testable import ViewerVoice
 import XCTest
 
 /// Opens at once and gives one loud moment.
 final class ReadySource: SoundSource {
-    func start(_ take: @escaping @Sendable (SoundEvent) -> Void) { take(.samples([9000, -9000])) }
-    func stop(_ done: @escaping @Sendable () -> Void) { done() }
+    private let on = OSAllocatedUnfairLock(initialState: false)
+    var isOn: Bool { on.withLock { $0 } }
+
+    func start(_ take: @escaping @Sendable (SoundEvent) -> Void) {
+        on.withLock { $0 = true }
+        take(.samples([9000, -9000]))
+    }
+    func stop(_ done: @escaping @Sendable () -> Void) {
+        on.withLock { $0 = false }
+        done()
+    }
 }
 
 /// Hears what it is told to, a part of it while the key is still down.
@@ -45,6 +56,7 @@ final class VoiceControllerTests: XCTestCase {
     private var voice: SilentVoice!
     private var controller: VoiceController!
     private var settings: UserDefaults!
+    private let microphone = ReadySource()
     private let suite = "hc-voice-\(UUID().uuidString)"
 
     /// What the next hold hears.
@@ -102,7 +114,7 @@ final class VoiceControllerTests: XCTestCase {
                 hasKeyboard: { true },
                 explain: { [unowned self] in explained.append($0) }
             ),
-            settings: settings, source: ReadySource(), makeEar: { [heard, deaf] in ToldEar(heard, isDeaf: deaf) }, voice: voice
+            settings: settings, source: microphone, makeEar: { [heard, deaf] in ToldEar(heard, isDeaf: deaf) }, voice: voice
         )
         await window.boot()
         await prompt.boot()
@@ -316,13 +328,52 @@ final class VoiceControllerTests: XCTestCase {
         XCTAssertTrue(controller.escape())
         XCTAssertEqual(window.composerText, "")
         XCTAssertFalse(controller.isDictating(into: window))
+    }
 
-        // Typing ends it, and the field is as it was typed.
+    /// In the field itself, before a word was heard.
+    func testTypingEndsADictation() async throws {
+        let host = NSHostingView(rootView: FloatingComposerView(appState: window, stage: ComposerStage()) { _ in })
+        let page = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 200), styleMask: [.borderless], backing: .buffered, defer: false)
+        page.isReleasedWhenClosed = false
+        page.contentView = host
+        host.layoutSubtreeIfNeeded()
+        func find(_ view: NSView) -> NSTextView? { view as? NSTextView ?? view.subviews.lazy.compactMap(find).first }
+        let field = try XCTUnwrap(find(host))
+
         controller.toggleDictation(into: window)
-        window.composerText = "No, typed"
-        try await until("it ends") { !controller.isDictating(into: window) }
-        try await Task.sleep(for: .milliseconds(100))
-        XCTAssertEqual(window.composerText, "No, typed")
+        XCTAssertTrue(microphone.isOn)
+        field.insertText("No", replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertFalse(microphone.isOn || controller.isDictating(into: window))
+        XCTAssertEqual(window.composerText, "No")
+    }
+
+    /// As the prompt does when it closes, and the window when it is hidden.
+    func testTheMicrophoneClosesWithThePageThatIsDictatedInto() {
+        prompt.composerText = "Please"
+        controller.toggleDictation(into: prompt)
+        controller.cancelDictation(into: window)
+        XCTAssertTrue(microphone.isOn)
+        controller.cancelDictation(into: prompt)
+        XCTAssertFalse(microphone.isOn || controller.isDictating(into: prompt))
+        XCTAssertEqual(prompt.composerText, "Please")
+    }
+
+    /// Before a word was heard, and with words that are for the window.
+    func testEscapeAfterTheReleaseThrowsTheWordsAwayToo() async throws {
+        let now = ContinuousClock.now
+        controller.pressed(at: now)
+        controller.released(at: now + .milliseconds(700))
+        words = "and back"
+        XCTAssertTrue(controller.escape())
+        places.window = .init(turn: 1, hasFocus: true)
+        try await hold("and back")
+        XCTAssertEqual(controller.hold.phase, .speech)
+        XCTAssertTrue(controller.escape())
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(moments, [.held, .thrownAway, .held, .handedOver, .thrownAway])
+        XCTAssertEqual(controller.hold.phase, .cancelled)
+        XCTAssertTrue(turns(prompt).isEmpty && turns(window).isEmpty)
+        XCTAssertFalse(controller.escape())
     }
 
     func testReturnSendsTheLastWordsToo() async throws {

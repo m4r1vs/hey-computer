@@ -31,20 +31,49 @@ final class MenuBarItem: NSObject, MenuBarFace {
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         item.button?.setAccessibilityLabel(appState.copy.brand.app)
         follow()
-        draw()
+        observeTheScreen()
     }
 
     var hasFace = true {
         didSet {
             guard hasFace != oldValue else { return }
-            if hasFace { face.start() } else { face.stop() }
+            live()
             draw()
         }
     }
 
-    @objc private func press() {
-        open(NSApp.currentEvent?.type == .rightMouseUp ? OpenRequest(ask: true) : OpenRequest(resume: true))
+    private func live() { if hasFace, !isLocked, !isAsleep { face.start() } else { face.stop() } }
+
+    // MARK: A screen that nobody sees
+
+    private var isLocked = false { didSet { live() } }
+    private var isAsleep = false { didSet { live() } }
+
+    private func observeTheScreen() {
+        let screens = NSWorkspace.shared.notificationCenter, everywhere = DistributedNotificationCenter.default()
+        screens.addObserver(self, selector: #selector(sleeps), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        screens.addObserver(self, selector: #selector(wakes), name: NSWorkspace.screensDidWakeNotification, object: nil)
+        // Else an app that is not in front may get them late.
+        everywhere.addObserver(
+            self, selector: #selector(locks), name: .init("com.apple.screenIsLocked"), object: nil, suspensionBehavior: .deliverImmediately
+        )
+        everywhere.addObserver(
+            self, selector: #selector(unlocks), name: .init("com.apple.screenIsUnlocked"), object: nil, suspensionBehavior: .deliverImmediately
+        )
     }
+
+    @objc private func sleeps() { isAsleep = true }
+    @objc private func wakes() { isAsleep = false }
+    @objc private func locks() { isLocked = true }
+    @objc private func unlocks() { isLocked = false }
+
+    /// What is open stays as it is. Only a window that is not there and would be empty goes on where it was last.
+    @objc private func press() {
+        open(NSApp.currentEvent?.type == .rightMouseUp
+            ? OpenRequest(ask: true) : OpenRequest(resume: appState.showsList && !appState.isWindowVisible))
+    }
+
+    private var shown: (needs: Int, works: Bool)?
 
     /// Shows what the status says, now and after each change.
     private func follow() {
@@ -53,6 +82,9 @@ final class MenuBarItem: NSObject, MenuBarFace {
         } onChange: { [weak self] in
             Task { @MainActor in self?.follow() }
         }
+        // The status comes every few seconds, mostly with no news.
+        if let shown, shown == (needs, works) { return }
+        shown = (needs, works)
         needsUser = needs > 0
         face.mood = needsUser ? .asking : works ? .thinking : .calm
         let copy = appState.copy
@@ -62,7 +94,7 @@ final class MenuBarItem: NSObject, MenuBarFace {
         draw()
     }
 
-    private var needsUser = false { didSet { if needsUser != oldValue { draw() } } }
+    private var needsUser = false
 
     private func draw() {
         item.button?.image = Self.picture(hasFace ? face.eyes : nil, needsUser: needsUser)

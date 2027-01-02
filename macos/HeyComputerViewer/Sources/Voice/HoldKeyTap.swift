@@ -61,6 +61,18 @@ public final class HoldKeyTap: @unchecked Sendable {
         return true
     }
 
+    /// After a sleep or a lock, which macOS may have used to turn it off or to take it away without a word.
+    public func revive() -> Bool {
+        if let port = state.withLockUnchecked({ $0.port }) {
+            if CFMachPortIsValid(port) {
+                CGEvent.tapEnable(tap: port, enable: true)
+                return true
+            }
+            stop()
+        }
+        return start()
+    }
+
     public func stop() {
         let (port, loop, change) = state.withLockUnchecked { state in
             defer { (state.port, state.loop) = (nil, nil) }

@@ -41,6 +41,8 @@ struct PromptView: View {
     var body: some View {
         GeometryReader { window in
             prompt(in: CGSize(width: window.size.width, height: window.size.height - scene.roof)).padding(.top, scene.roof)
+                // Not the drop, nor what is on its way back.
+                .allowsHitTesting(scene.isOpen)
         }
         .onAppear { appState.conversation.view.onAnswerTop = { [stage] in stage.sheetTop = $0 } }
         .onChange(of: colorScheme) { _, scheme in

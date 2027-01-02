@@ -194,7 +194,11 @@ final class VoiceController {
         on(everywhere, .init("com.apple.screenIsLocked")) { $0.abandon() }
         on(here, NSWorkspace.willSleepNotification) { $0.abandon() }
         on(here, NSWorkspace.sessionDidResignActiveNotification) { $0.abandon() }
-        on(here, NSWorkspace.didWakeNotification) { $0.listener.prepareAgain() }
+        on(here, NSWorkspace.didWakeNotification) {
+            $0.listener.prepareAgain()
+            $0.revive()
+        }
+        on(everywhere, .init("com.apple.screenIsUnlocked")) { $0.revive() }
         on(everywhere, .init("com.apple.accessibility.api")) { voice in
             Task {
                 // It comes before the list has changed.
@@ -214,6 +218,11 @@ final class VoiceController {
         }
     }
 
+    private func revive() {
+        microphone?.prepareAgain()
+        if !tap.revive() { waitForPermission() }
+    }
+
     private func abandon() {
         tap.endHold()
         listener.cancel()
@@ -226,7 +235,7 @@ final class VoiceController {
         case .released: released(at: press.time)
         case .cancelled: cancelled()
         // With a window of ours in front, the key comes by there and may mean something else.
-        case .escape: if !surroundings.hasKeyboard() { stopReading() }
+        case .escape: if !surroundings.hasKeyboard(), !cancelled() { stopReading() }
         }
     }
 
@@ -247,7 +256,13 @@ final class VoiceController {
         listener.end(at: time)
     }
 
-    func cancelled() { if hold.isHeld { listener.cancel() } }
+    /// Until its text is there. True if there was something to cancel.
+    @discardableResult
+    func cancelled() -> Bool {
+        guard hold.isHeld || hold.phase == .speech else { return false }
+        listener.cancel()
+        return true
+    }
 
     private func take(_ event: HoldEvent) {
         let before = hold.phase
@@ -373,14 +388,13 @@ final class VoiceController {
         }
     }
 
-    /// The words after what was typed before, in the place of those that were there. Somebody who types
-    /// ends the dictation, and the field stays as they have it.
+    /// Somebody types, or the field is not to be seen any more.
+    func cancelDictation(into state: AppState) { if isDictating(into: state) { listener.cancel() } }
+
+    /// The words after what was typed before, in the place of those that were there. What somebody has typed
+    /// meanwhile stays as it is.
     private func write(_ words: String, of dictation: Dictation) {
-        guard let state = dictation.target else { return }
-        guard state.composerText == dictation.shown else {
-            if self.dictation === dictation { listener.cancel() }
-            return end(dictation)
-        }
+        guard let state = dictation.target, state.composerText == dictation.shown else { return }
         dictation.shown = Self.join(dictation.typed, words)
         state.composerText = dictation.shown
     }
@@ -409,7 +423,8 @@ final class VoiceController {
 
     /// In a window of ours, before anything else gets it. True if there was something to stop.
     func escape() -> Bool {
-        if dictation != nil || hold.isHeld {
+        // With words for the prompt, Escape closes that, which throws them away as well.
+        if dictation != nil || hold.isHeld || hold.phase == .speech && destination.isInWindow {
             listener.cancel()
             return true
         }

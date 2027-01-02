@@ -816,5 +816,7 @@ private struct WindowComposer: View {
     var body: some View {
         FloatingComposerView(appState: appState, stage: stage, onHeightChanged: onHeightChanged)
             .background { ComposerFace(stage, accent: appState.themeManager.accent, isOnPaper: true).padding(.top, -WaveBar.room) }
+            // The list of conversations has none.
+            .onDisappear { appState.voice?.cancelDictation(into: appState) }
     }
 }

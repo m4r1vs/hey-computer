@@ -24,6 +24,15 @@ public final class Microphone: SoundSource, @unchecked Sendable {
         queue.async { [self] in _ = try? ready() }
     }
 
+    /// An engine that was made before the computer slept is not relied on.
+    public func prepareAgain() {
+        queue.async { [self] in
+            guard take == nil else { return }
+            drop()
+            _ = try? ready()
+        }
+    }
+
     public func start(_ take: @escaping @Sendable (SoundEvent) -> Void) {
         queue.async { [self] in
             self.take = take

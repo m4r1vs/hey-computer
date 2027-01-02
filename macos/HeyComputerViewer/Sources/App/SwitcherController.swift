@@ -146,3 +146,15 @@ struct SwitcherOverlay: View {
         .themeColor(appState.themeManager.accent)
     }
 }
+
+@MainActor
+@Observable
+final class PromptPresentation {
+    static let fade = 0.22
+
+    var isOpen = false {
+        didSet { if !isOpen { closing += 1 } }
+    }
+
+    private(set) var closing = 0
+}

@@ -209,6 +209,7 @@ private struct ComposerTextView: NSViewRepresentable {
     let onNudge: () -> Void
     let onAttachItems: ([ComposerAttachment]) -> Void
     let onCaret: (CGPoint) -> Void
+    let onEdit: () -> Void
 
     private static let minHeight: CGFloat = 26
     private static let maxHeight: CGFloat = 160
@@ -317,6 +318,7 @@ private struct ComposerTextView: NSViewRepresentable {
             let latest = textView.string
             if parent.text != latest {
                 parent.text = latest
+                parent.onEdit()
             }
             textView.notifyHeight()
         }
@@ -452,7 +454,7 @@ private struct WordsOnTheirWay: ViewModifier {
 }
 
 /// What the face and the wave know of the conversation.
-struct ComposerMoment: Equatable {
+private struct ComposerMoment: Equatable {
     var page = 0
     var isHeard = false, isVain = false, isAsked = false, isWorking = false, isAnswering = false, hasText = false
 
@@ -595,7 +597,8 @@ struct FloatingComposerView: View {
                         onAttachItems: { newItems in
                             appendAttachments(newItems)
                         },
-                        onCaret: { stage.look(atCaret: $0) }
+                        onCaret: { stage.look(atCaret: $0) },
+                        onEdit: { appState.voice?.cancelDictation(into: appState) }
                     )
                     .frame(height: heard == nil ? editorHeight : 28)
                     .opacity(heard == nil ? 1 : 0)

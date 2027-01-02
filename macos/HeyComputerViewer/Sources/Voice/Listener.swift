@@ -20,6 +20,8 @@ public final class Listener {
         var hasWords = false
         /// The verdict is out.
         var isOver = false
+        /// Nobody wants its words any more.
+        var isCancelled = false
 
         init(id: Int, began: ContinuousClock.Instant, isKey: Bool, ear: any Ear, handler: @escaping Handler) {
             (self.id, self.began, self.isKey, self.ear, self.handler) = (id, began, isKey, ear, handler)
@@ -36,6 +38,8 @@ public final class Listener {
     private let source: any SoundSource
     private let makeEar: () -> any Ear
     private var hold: Hold?
+    /// The newest one whose key is up, while its last words are being worked out.
+    private var finishing: Hold?
     private var next: (any Ear)?
     private var count = 0
 
@@ -105,15 +109,18 @@ public final class Listener {
         }
         // Words are on the screen already, so the answer to "tap or not" need not wait.
         if hold.hasWords || !hold.isKey { judge(hold, .speech) }
+        finishing = hold
         source.stop { [weak self] in
             Task { @MainActor in await self?.finish(hold) }
         }
     }
 
+    /// Also when the key is up already, until the text is there.
     public func cancel() {
-        guard let hold = letGo() else { return }
+        guard let hold = letGo() ?? finishing else { return }
+        finishing = nil
         source.stop {}
-        hold.isOver = true
+        (hold.isOver, hold.isCancelled) = (true, true)
         hold.tell(.cancelled)
         drop(hold.ear)
     }
@@ -140,6 +147,8 @@ public final class Listener {
         } catch {
             text = nil
         }
+        if finishing === hold { finishing = nil }
+        guard !hold.isCancelled else { return }
         if let text {
             if !hold.isOver { judge(hold, text.isEmpty ? .tap : .speech) }
             if !(text.isEmpty && hold.isKey && !hold.hasWords) { hold.tell(.text(text)) }

@@ -561,23 +561,6 @@ final class OverlayTests: XCTestCase {
         }
     }
 
-    /// Where it is clear, a click is for the app below, also after the drop, which takes no click at all.
-    func testClicksGoThroughWhereThePromptIsClear() throws {
-        let panel = PromptPanel(title: "") { _ in false }
-        let screens = NSScreen.screens.reduce(NSRect.zero) { $0.union($1.frame) }
-        panel.setFrame(NSRect(x: screens.minX - 40_000, y: screens.minY - 40_000, width: 100, height: 100), display: false)
-        panel.orderBack(nil)
-        defer { panel.close() }
-        for _ in 0..<2 {
-            panel.takesInput = false
-            XCTAssertTrue(panel.ignoresMouseEvents)
-            XCTAssertFalse(panel.canBecomeKey)
-            panel.takesInput = true
-            XCTAssertFalse(panel.ignoresMouseEvents)
-            XCTAssertEqual(ClickThrough.isOn(panel), true)
-        }
-    }
-
     /// The real one, which has the keyboard while another app is in front. It is seen for some seconds.
     func testAWeekAndTheKeysOfThePrompt() async throws {
         guard Self.isSeen else { throw XCTSkip("set HC_SEEN=1") }

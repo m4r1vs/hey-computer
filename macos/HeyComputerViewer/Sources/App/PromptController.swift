@@ -91,7 +91,7 @@ final class PromptController {
     /// The words of a hold are in the field.
     func settle() async { await scene.settle() }
 
-    /// The window is there, for the drop. It takes no click and no key.
+    /// The window is there, for the drop. It takes no key, and nothing in it can be clicked.
     private func comeUp() {
         guard let panel else { return }
         round += 1
@@ -177,8 +177,9 @@ final class PromptController {
 
     func close() {
         guard scene.isOpen else { return }
-        // A hold that began here ends here.
+        // What began here ends here, and the microphone with it.
         appState.voice?.cancelled()
+        appState.voice?.cancelDictation(into: appState)
         leave(hasAnswer: appState.hasThread)
     }
 
@@ -204,6 +205,7 @@ final class PromptController {
         panel.onSpace = { [weak self] isDown in
             if isDown { self?.appState.voice?.pressed(isSpace: true) } else { self?.appState.voice?.released() }
         }
+        panel.onSpaceLost = { [weak self] in self?.appState.voice?.cancelled() }
         let host = NSHostingView(rootView: PromptView(appState: appState, scene: scene))
         host.sizingOptions = []
         panel.contentView = host
@@ -224,26 +226,16 @@ final class PromptController {
     /// Whatever else gets the keyboard closes it, so that two overlays are never open together.
     private func closeUnlessFocused() {
         guard let panel, scene.isOpen, !Self.hasFocus(panel) else { return }
-        // An overlay that closes for this one gives the focus back to its app, and that can come after.
-        if !tookFocusBack, Date.now.timeIntervalSince(openedAt) < 0.6 {
+        // An overlay that closes for this one gives the focus back to its app, and that can come after. Who has
+        // clicked somewhere since wants to be there.
+        let time = Date.now.timeIntervalSince(openedAt)
+        if !tookFocusBack, time < 0.6, CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown) > time {
             tookFocusBack = true
             panel.makeKeyAndOrderFront(nil)
             return
         }
         close()
     }
-}
-
-@MainActor
-@Observable
-final class PromptPresentation {
-    static let fade = 0.22
-
-    var isOpen = false {
-        didSet { if !isOpen { closing += 1 } }
-    }
-
-    private(set) var closing = 0
 }
 
 /// A window over the one in front, which stays that.
@@ -253,6 +245,8 @@ final class PromptPanel: NSPanel {
     /// Whether Space is the key to speak now, and that it went down or up.
     var holdsSpace: () -> Bool = { false }
     var onSpace: (_ isDown: Bool) -> Void = { _ in }
+    /// The keyboard went elsewhere while it was down.
+    var onSpaceLost: () -> Void = {}
     private var isHoldingSpace = false
 
     init(title: String, onKey: @escaping (NSEvent) -> Bool) {
@@ -271,13 +265,8 @@ final class PromptPanel: NSPanel {
         self.title = title
     }
 
-    /// Without it clicks go through all of it, and with it still where it is clear.
-    var takesInput = true {
-        didSet {
-            ignoresMouseEvents = !takesInput
-            if takesInput { ClickThrough.restore(self) }
-        }
-    }
+    /// Clicks go through where it is clear, and only for as long as nobody sets `ignoresMouseEvents`, to whatever.
+    var takesInput = true
 
     var isAboveMenuBar = false {
         didSet { level = isAboveMenuBar ? .init(rawValue: NSWindow.Level.statusBar.rawValue + 1) : .floating }
@@ -288,7 +277,10 @@ final class PromptPanel: NSPanel {
     override func resignKey() {
         super.resignKey()
         // Somebody else sees it go up.
-        isHoldingSpace = false
+        if isHoldingSpace {
+            isHoldingSpace = false
+            onSpaceLost()
+        }
     }
 
     /// Escape closes it from wherever the focus is, unless it ends a composed character.
@@ -375,30 +367,5 @@ private extension NSEvent {
             timestamp: timestamp, windowNumber: windowNumber, context: nil,
             characters: key, charactersIgnoringModifiers: key, isARepeat: isARepeat, keyCode: keyCode
         )
-    }
-}
-
-/// Clicks go through the clear parts of a window only until somebody has said whether it ignores them: from then
-/// on it is all or nothing. AppKit has no way back, so this takes that mark off again.
-enum ClickThrough {
-    private typealias Connection = @convention(c) () -> Int32
-    private typealias Tags = @convention(c) (Int32, UInt32, UnsafeMutablePointer<UInt64>, Int32) -> Int32
-
-    private static let takesAll: UInt64 = 0x400
-    private nonisolated(unsafe) static let server = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
-    private static let connection = dlsym(server, "SLSMainConnectionID").map { unsafeBitCast($0, to: Connection.self) }
-
-    @MainActor
-    static func restore(_ window: NSWindow) { _ = call("SLSClearWindowTags", window, takesAll) }
-
-    /// For a test: whether clear parts let clicks through.
-    @MainActor
-    static func isOn(_ window: NSWindow) -> Bool? { call("SLSGetWindowTags", window, 0).map { $0 & takesAll == 0 } }
-
-    @MainActor
-    private static func call(_ name: String, _ window: NSWindow, _ tags: UInt64) -> UInt64? {
-        guard let connection, let symbol = dlsym(server, name), let number = UInt32(exactly: window.windowNumber) else { return nil }
-        var tags = tags
-        return unsafeBitCast(symbol, to: Tags.self)(connection(), number, &tags, 64) == 0 ? tags : nil
     }
 }
