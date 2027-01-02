@@ -208,7 +208,7 @@ impl Answer {
         }
         let live = self.live.borrow();
         live.as_ref()
-            .is_none_or(|live| live.has_words() || live.pending_question.is_some())
+            .is_some_and(|live| live.has_words() || live.pending_question.is_some())
     }
 
     /// The running answer has begun.

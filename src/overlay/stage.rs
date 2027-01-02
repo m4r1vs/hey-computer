@@ -17,7 +17,7 @@ use wayland_shell_daemon::theme;
 
 use super::edge::{self, BALL, Drop, TEAR_MS, TEARS_AT};
 use crate::look::Rgba;
-use crate::look::bar::{Carried, Phase, State};
+use crate::look::bar::{Carried, Phase};
 use crate::look::motion::{Kind, Spring, Tween, lerp, smooth};
 use crate::look::path::Path;
 use crate::viewer::composer::LARGE;
@@ -1217,11 +1217,6 @@ impl Stage {
         let ink = role("on-primary-container").mix(role("on-surface"), tone);
         let scale = lerp(1.0, asked.scale, t);
         write(snapshot, &asked.words.layout, at, scale, ink);
-    }
-
-    /// The state of the wave changes, and the face with it.
-    pub fn set_state(&self, state: State) {
-        self.parts().bar.set_state(state);
     }
 }
 

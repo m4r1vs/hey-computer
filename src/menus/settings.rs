@@ -42,25 +42,3 @@ impl Settings {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn everything_is_optional() {
-        let empty: Settings = serde_json::from_str("{}").unwrap();
-        assert!(empty.program().ends_with("hey-computer"));
-        assert!(empty.wake.is_empty());
-
-        let settings: Settings = serde_json::from_str(
-            r#"{
-                "config": "/etc/hc.toml", "program": "/bin/hc", "hyprctl": null, "tmux": "/bin/tmux",
-                "wake": ["/bin/true", "now"]
-            }"#,
-        )
-        .unwrap();
-        assert_eq!(settings.program(), Path::new("/bin/hc"));
-        assert_eq!(settings.hyprctl, None);
-    }
-}

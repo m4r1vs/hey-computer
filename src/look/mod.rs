@@ -1,6 +1,6 @@
 //! Computer's face and the wave it dives into, without a toolkit: the numbers
 //! that all apps share, everything that moves, and where each outline is at one
-//! moment. Whoever paints it (`src/viewer/face.rs` and `wave.rs`) only fills
+//! moment. Whoever paints it (`src/viewer/wave.rs`) only fills
 //! those outlines.
 //!
 //! - [`data`]: `assets/face.json` and `assets/turn.json`.
