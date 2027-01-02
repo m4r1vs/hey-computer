@@ -1,5 +1,6 @@
 import SwiftUI
 import ViewerCards
+import ViewerLook
 import ViewerShared
 
 /// That of the composer, measured at once.
@@ -32,7 +33,7 @@ struct CardChangesChip: View {
     /// Six lines and a half: where one is cut off, there is more to scroll to.
     private static let maxLinesHeight: CGFloat = 91
 
-    private var fade: Animation? { reduceMotion ? nil : .easeOut(duration: 0.15) }
+    private var fade: Animation? { reduceMotion ? nil : .easeOut(duration: 0.15).speed(Motion.speed) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {

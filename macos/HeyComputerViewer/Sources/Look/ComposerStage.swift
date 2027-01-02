@@ -88,7 +88,7 @@ public final class ComposerStage {
         move { $0.leave() }
     }
 
-    public static let lands = Drop.lands, leaves = Drop.leaves, closes = Drop.closes
+    public static let lands = Drop.lands / Motion.speed, leaves = Drop.leaves / Motion.speed, closes = Drop.closes / Motion.speed
 
     private func move(_ what: (inout Drop) -> Void) {
         drop.isStill = bar.isStill
@@ -99,7 +99,7 @@ public final class ComposerStage {
 
     private func stepDrop(_ seconds: Double) {
         guard drop.isMoving || drop.isHeld else { return }
-        switch drop.step(seconds) {
+        switch drop.step(seconds * Motion.speed) {
         case .lands: bar.land()
         case .packs: drop.take(from: bar.placeInSight.map { CGPoint(x: $0.x + drop.field.minX, y: $0.y + drop.field.minY) })
         case nil: break

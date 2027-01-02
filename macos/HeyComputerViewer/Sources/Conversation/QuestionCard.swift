@@ -197,7 +197,7 @@ private struct AnswerStyle: ButtonStyle {
             .overlay { if isChosen { Capsule().inset(by: -4).strokeBorder(.primary, lineWidth: 2) } }
             .contentShape(.capsule)
             .scaleEffect(configuration.isPressed ? 0.97 : 1)
-            .animation(.spring(response: 0.25, dampingFraction: 0.7), value: configuration.isPressed)
+            .animation(.spring(response: 0.25, dampingFraction: 0.7).speed(Motion.speed), value: configuration.isPressed)
     }
 }
 

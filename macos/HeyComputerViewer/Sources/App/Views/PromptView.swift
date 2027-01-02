@@ -73,7 +73,7 @@ struct PromptView: View {
                     .background(alignment: .top) {
                         answer(height: showsAnswer ? page : composerHeight.whole, limit: limit)
                             // Ahead of the movement: there is no hole while the composer leaves.
-                            .animation(.easeOut(duration: 0.1)) { $0.opacity(showsAnswer ? 1 : 0) }
+                            .animation(.easeOut(duration: 0.1).speed(Motion.speed)) { $0.opacity(showsAnswer ? 1 : 0) }
                             .allowsHitTesting(showsAnswer)
                             .accessibilityHidden(!showsAnswer)
                     }
@@ -81,10 +81,10 @@ struct PromptView: View {
                     .background { ComposerFace(stage, accent: appState.themeManager.accent, isOnPaper: false).padding(.top, -WaveBar.room) }
                     .onChange(of: showsAnswer ? page + Self.gap : nil, initial: true) { stage.pageHeight = $1 }
                     .padding(.top, top)
-                    .animation(reduceMotion ? nil : .spring(duration: 0.45, bounce: 0.12), value: showsAnswer)
-                    .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: page)
+                    .animation(reduceMotion ? nil : .spring(duration: 0.45, bounce: 0.12).speed(Motion.speed), value: showsAnswer)
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.3).speed(Motion.speed), value: page)
                     // The drop grows with its words, and does not look for another place meanwhile.
-                    .animation(reduceMotion || !scene.isOpen ? nil : .smooth(duration: 0.3), value: top)
+                    .animation(reduceMotion || !scene.isOpen ? nil : .smooth(duration: 0.3).speed(Motion.speed), value: top)
                 if scene.isOpen { notice }
                 Spacer(minLength: 0)
             }
@@ -125,7 +125,7 @@ struct PromptView: View {
             // A long thread scrolls below it.
             .overlay(alignment: .topLeading) { openInWindow.padding(12).opacity(isPointedAt ? 1 : 0) }
             .onHover { isPointedAt = $0 }
-            .animation(.easeOut(duration: 0.15), value: isPointedAt)
+            .animation(.easeOut(duration: 0.15).speed(Motion.speed), value: isPointedAt)
             .frame(maxWidth: Self.width)
     }
 

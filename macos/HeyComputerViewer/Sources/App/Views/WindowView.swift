@@ -141,10 +141,10 @@ public struct WindowView: View {
                 notices
                 switcher(in: space.size)
             }
-            .animation(.smooth(duration: 0.18), value: appState.showsList)
-            .animation(isStill ? .smooth(duration: 0.15) : .spring(response: 0.32, dampingFraction: 0.8), value: appState.switcherVisible)
-            .animation(.spring(response: 0.28, dampingFraction: 0.88), value: appState.findVisible)
-            .animation(.spring(response: 0.28, dampingFraction: 0.88), value: appState.toasts.count)
+            .animation(.smooth(duration: 0.18).speed(Motion.speed), value: appState.showsList)
+            .animation((isStill ? Animation.smooth(duration: 0.15) : .spring(response: 0.32, dampingFraction: 0.8)).speed(Motion.speed), value: appState.switcherVisible)
+            .animation(.spring(response: 0.28, dampingFraction: 0.88).speed(Motion.speed), value: appState.findVisible)
+            .animation(.spring(response: 0.28, dampingFraction: 0.88).speed(Motion.speed), value: appState.toasts.count)
         }
         // The title bar is a part of the page.
         .ignoresSafeArea()

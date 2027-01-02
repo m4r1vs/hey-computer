@@ -3,6 +3,12 @@ import SwiftUI
 // What everything of the face and the wave moves with. Nothing here reads a clock: the owner says how much
 // time has passed, so that a picture can be repeated.
 
+public enum Motion {
+    /// All motion but that of the wave is so much faster than it was drawn: its reader has the animations of his
+    /// phone at half their length, and it is to feel the same here.
+    public static let speed = 2.0
+}
+
 /// A value on a spring. It can get a new target while it moves, and keeps its speed.
 struct Sprung {
     private(set) var value: Double

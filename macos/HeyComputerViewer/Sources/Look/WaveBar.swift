@@ -206,7 +206,7 @@ public struct WaveBar {
             (face.mood, face.gaze) = (.braced, .toward(CGPoint(x: 0.6, y: 0.5)))
             caught.kind = Look.face.springs.mood.spring
             caught.go(to: turn.splash.catch.height, isStill: isStill)
-            later = (flow.now + 0.3, .enjoy)
+            later = (flow.now + 0.3 / Motion.speed, .enjoy)
         case .under:
             line.jump(to: wantedLine)
             caught.go(to: 0, isStill: isStill)
@@ -232,7 +232,7 @@ public struct WaveBar {
             enter(.seat)
         }
         let seat = Place(x: Self.face.seat, y: seatY + hop.value, wide: 1 - 0.5 * squash.value, high: 1 + squash.value)
-        let t = flow.now - began
+        let t = (flow.now - began) * Motion.speed
         switch phase {
         case .seat:
             place = seat
@@ -393,7 +393,8 @@ public struct WaveBar {
             case .enjoy: face.mood = .beaming
             }
         }
-        line.step(dt); hop.step(dt); squash.step(dt); caught.step(dt); face.step(dt)
+        let fast = dt * Motion.speed
+        line.step(fast); hop.step(fast); squash.step(fast); caught.step(fast); face.step(dt)
         if let at = ring?.at, now - at > 1.4 { ring = nil }
         if !isStill {
             columns.step(dt)
