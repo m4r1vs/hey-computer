@@ -421,7 +421,8 @@ private struct KeepsToEdge: ViewModifier {
 
     func body(content: Content) -> some View {
         let (offset, scale) = way.place(atLeft: isLeft)
-        content.scaleEffect(scale, anchor: isLeft ? .leading : .trailing).offset(offset).opacity(scale > 0 ? 1 : 0)
+        // Never 0: AppKit ends the app when a text field is to be drawn again under a scale that has no way back.
+        content.scaleEffect(max(scale, 0.01), anchor: isLeft ? .leading : .trailing).offset(offset).opacity(scale > 0 ? 1 : 0)
     }
 }
 
