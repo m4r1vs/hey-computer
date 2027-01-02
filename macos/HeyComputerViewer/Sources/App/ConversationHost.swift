@@ -77,6 +77,7 @@ extension AppState {
         cards.started = { [weak self] in self?.askStarted($0) }
         cards.isStarting = { [weak self] in self?.isCardStarting = $0 }
         model.onAwaitingAnswer = { [weak self] in self?.isAwaitingAnswer = $0 }
+        model.onAnswering = { [weak self] in self?.isAnswering = $0 }
         model.commands.attach = { [weak self] conversation, _ in try await self?.attach(to: conversation) }
         model.commands.reload = { [weak self] in try await self?.reloadThread(at: $0) }
         model.commands.answer = { [weak self] in try await self?.sendAnswer(conversationId: $0, answer: $1) }

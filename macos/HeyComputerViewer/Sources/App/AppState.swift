@@ -258,6 +258,8 @@ public final class AppState {
     }
     /// See `ConversationState.isAwaitingAnswer`.
     public internal(set) var isAwaitingAnswer: Bool = false
+    /// See `ConversationState.isAnswering`.
+    var isAnswering = false
     /// Counts the steps of all turns.
     public private(set) var stepCount: Int = 0
     private var lastStep: String?

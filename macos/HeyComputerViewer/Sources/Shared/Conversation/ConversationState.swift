@@ -204,6 +204,14 @@ public extension ConversationState {
             return turn.turn.pendingQuestion != nil && !turn.wasPassed && ConversationReducer.isActive(turn.turn.status)
         }
     }
+
+    /// The answer that is being made has its first words, or a card.
+    var isAnswering: Bool {
+        for case .turn(let turn) in items.reversed() where ConversationReducer.isActive(turn.turn.status) {
+            return !turn.turn.markdown.allSatisfy(\.isWhitespace) || !turn.turn.widgets.isEmpty
+        }
+        return false
+    }
 }
 
 /// The stream of the live turn.

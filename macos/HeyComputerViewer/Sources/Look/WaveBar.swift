@@ -1,14 +1,17 @@
 import SwiftUI
 
 /// The wave in a composer, and the face that sits behind its edge: what both do says what the conversation is
-/// at. While Computer works the face is under the surface.
+/// at. While Computer thinks the face is under the surface, until the first words of the answer.
 ///
 /// The face never fades, and is never in another place from one picture to the next: it is on its seat, on its
 /// way in or out, or under the surface. It ends the jump that it is in before it turns round. All places are
 /// points from the upper left corner of the composer.
 public struct WaveBar {
     public enum State: Equatable {
-        case rest, typing, listening, thinking, question, answer, stopped
+        case rest, typing, listening, thinking, question
+        /// The first words of the answer are there, and Computer still works.
+        case answering
+        case answer, stopped
         /// The composer is not there, and so neither is the face.
         case away
     }
@@ -103,11 +106,12 @@ public struct WaveBar {
         guard state != self.state else { return }
         let before = self.state
         (self.state, later) = (state, nil)
-        flow.run(state == .thinking)
+        flow.run(state == .thinking || state == .answering)
         flood.go(to: state == .listening ? 1 : 0, ms: state == .listening ? turn.voice.floodMs : turn.voice.ebbMs, isStill: isStill)
         columns.damping = state == .stopped ? turn.vessel.stopped : turn.vessel.damping
         if state != .listening { loudness = 0 }
-        if !dives { cheers = state == .answer && before == .thinking }
+        // A short answer is over before the face is on its seat.
+        if before == .thinking { cheers = state == .answering || state == .answer }
         if phase == .seat { express() }
         settle()
     }
@@ -125,7 +129,7 @@ public struct WaveBar {
     mutating func setLine(_ above: Double, glides: Bool) {
         wantedLine = above
         if phase == .seat, glides { line.go(to: above, isStill: isStill) } else if phase == .seat || phase == .under { line.jump(to: above) }
-        if state == .question || state == .answer, phase == .seat, later != nil || state == .question { face.gaze = .at(read) }
+        if [.question, .answering, .answer].contains(state), phase == .seat, later != nil || state == .question { face.gaze = .at(read) }
         settle()
     }
 
@@ -154,7 +158,7 @@ public struct WaveBar {
         // Only without motion it is seen while it works.
         case .thinking: if isStill { (face.mood, face.gaze) = (.thinking, nil) }
         case .question: (face.mood, face.gaze) = (.asking, .at(read))
-        case .answer:
+        case .answering, .answer:
             (face.mood, face.gaze) = (.calm, .at(read))
             later = (flow.now + life.answerMs / 1000, .lookUp)
         case .stopped:

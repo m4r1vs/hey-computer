@@ -30,6 +30,7 @@ final class VoiceController {
         fileprivate let typed: String
         /// What the field had last from here. If it has something else, somebody types.
         fileprivate var shown: String
+        fileprivate(set) var level = 0.0
         fileprivate var end: CheckedContinuation<Void, Never>?
 
         fileprivate init(into target: AppState) {
@@ -298,6 +299,7 @@ final class VoiceController {
     // MARK: Into the composer
 
     func isDictating(into state: AppState) -> Bool { dictation?.target === state }
+    func level(into state: AppState) -> Double { isDictating(into: state) ? dictation?.level ?? 0 : 0 }
 
     /// The one button of an empty composer, and the same button while it listens.
     func toggleDictation(into state: AppState) {
@@ -325,7 +327,8 @@ final class VoiceController {
         case .failed(let reason):
             end(dictation)
             explain(reason, on: dictation.target ?? window)
-        case .down, .level, .up: break
+        case .level(let level): dictation.level = level
+        case .down, .up: break
         }
     }
 

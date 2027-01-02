@@ -15,7 +15,7 @@ final class LookTests: XCTestCase {
     func testTheFaceNeverJumpsFromOnePictureToTheNext() {
         var chance = Chance(state: 3)
         var bar = WaveBar(seed: 3)
-        let states: [WaveBar.State] = [.rest, .typing, .listening, .thinking, .question, .answer, .stopped, .away]
+        let states: [WaveBar.State] = [.rest, .typing, .listening, .thinking, .question, .answering, .answer, .stopped, .away]
         for _ in 0..<300 {
             bar.show(states.randomElement(using: &chance)!)
             if Bool.random(using: &chance) { bar.step() }
@@ -30,7 +30,7 @@ final class LookTests: XCTestCase {
         }
     }
 
-    func testItIsUnderTheWaveWhileComputerWorksAndComesOutAgain() {
+    func testItIsUnderTheWaveUntilTheFirstWordsOfTheAnswer() {
         var bar = WaveBar(seed: 3)
         bar.show(.rest)
         bar.advance(2)
@@ -41,9 +41,14 @@ final class LookTests: XCTestCase {
             bar.advance(0.05)
             XCTAssertEqual(bar.place.nearness, 0)
         }
-        bar.show(.answer)
+        bar.show(.answering)
         bar.advance(3)
-        XCTAssertEqual(bar.place.nearness, 1)
+        // A later step makes it hop, and no more.
+        for _ in 0..<100 {
+            bar.step()
+            bar.advance(0.05)
+            XCTAssertEqual(bar.place.nearness, 1)
+        }
     }
 
     /// At rest there are only the few pictures of the drifting wave, and without motion none.

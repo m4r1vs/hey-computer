@@ -17,6 +17,7 @@ final class ComposerMomentTests: XCTestCase {
         XCTAssertEqual(now { ($0.isWorking, $0.isAsked) = (false, true) }, .question)
         XCTAssertEqual(now { $0.isHeard = true }, .listening, "a question is answered by voice as well")
         XCTAssertEqual(now { ($0.isHeard, $0.isAsked, $0.isWorking) = (false, false, true) }, .thinking)
+        XCTAssertEqual(now { $0.isAnswering = true }, .answering)
         XCTAssertEqual(now { $0.isWorking = false }, .answer)
         XCTAssertEqual(now { $0.hasText = true }, .typing)
         XCTAssertEqual(now { $0.hasText = false }, .rest, "the answer is no news any more")

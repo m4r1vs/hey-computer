@@ -362,10 +362,10 @@ private struct AsDrawn: ButtonStyle {
 /// What the face and the wave know of the conversation.
 struct ComposerMoment: Equatable {
     var page = 0
-    var isShown = true, isHeard = false, isAsked = false, isWorking = false, hasText = false
+    var isShown = true, isHeard = false, isAsked = false, isWorking = false, isAnswering = false, hasText = false
 
     func state(_ ended: WaveBar.State) -> WaveBar.State {
-        !isShown ? .away : isHeard ? .listening : isAsked ? .question : isWorking ? .thinking : hasText ? .typing : ended
+        !isShown ? .away : isHeard ? .listening : isAsked ? .question : isWorking ? isAnswering ? .answering : .thinking : hasText ? .typing : ended
     }
 
     /// How the last turn ended, until something else is done. What was over before the page came is no news.
@@ -431,7 +431,7 @@ struct FloatingComposerView: View {
     private var moment: ComposerMoment {
         ComposerMoment(
             page: appState.page.number, isShown: isShown, isHeard: isDictating, isAsked: appState.isAwaitingAnswer,
-            isWorking: appState.isWorking, hasText: !appState.composerText.isEmpty
+            isWorking: appState.isWorking, isAnswering: appState.isAnswering, hasText: !appState.composerText.isEmpty
         )
     }
 
@@ -567,7 +567,7 @@ struct FloatingComposerView: View {
             stage.show(now.state(ended))
         }
         .onChange(of: appState.stepCount) { stage.step() }
-        .onAppear { stage.level = { appState.voice?.dictation?.words.level ?? 0 } }
+        .onAppear { stage.level = { appState.voice?.level(into: appState) ?? 0 } }
     }
 
     // MARK: - Subviews

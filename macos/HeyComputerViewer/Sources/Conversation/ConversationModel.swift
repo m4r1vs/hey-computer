@@ -45,6 +45,11 @@ public final class ConversationModel {
     private var isAwaitingAnswer = false {
         didSet { if isAwaitingAnswer != oldValue { onAwaitingAnswer(isAwaitingAnswer) } }
     }
+    /// For every change of `ConversationState.isAnswering`.
+    public var onAnswering: (Bool) -> Void = { _ in }
+    private var isAnswering = false {
+        didSet { if isAnswering != oldValue { onAnswering(isAnswering) } }
+    }
 
     /// What Computer waits for, and the conversation that an answer goes to.
     public var openQuestion: (conversation: UInt64, question: PendingQuestion)? {
@@ -187,6 +192,7 @@ public final class ConversationModel {
             if let id = turn.turn.turnId, let local = turn.localId { cards.inputs.move(from: .local(local), to: .id(id)) }
         }
         isAwaitingAnswer = state.isAwaitingAnswer
+        isAnswering = state.isAnswering
         // Words change no card, and there are many.
         if case .chunk = event {} else { cards.inputs.show(CardSegment.current(in: state)) }
         let keys = Set(state.items.map(\.key))
