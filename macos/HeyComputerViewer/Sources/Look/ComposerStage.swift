@@ -53,6 +53,7 @@ public final class ComposerStage {
         change { $0.setLine(line, glides: abs(line - $0.wantedLine) > 30) }
     }
 
+    /// `what` must not ask for `bar`, or Swift ends the app.
     fileprivate func change(_ what: (inout WaveBar) -> Void) {
         what(&bar)
         clock?.schedule()
@@ -508,9 +509,15 @@ public final class SeatView: NSView {
     override public func mouseMoved(with event: NSEvent) { point(event) }
     override public func mouseDragged(with event: NSEvent) { point(event) }
     override public func mouseExited(with _: NSEvent) { stage.change { $0.point(at: nil) } }
-    override public func mouseDown(with event: NSEvent) { stage.change { _ = $0.press(at: place(ofWindow: event.locationInWindow)) } }
+    override public func mouseDown(with event: NSEvent) {
+        let place = place(ofWindow: event.locationInWindow)
+        stage.change { _ = $0.press(at: place) }
+    }
     override public func mouseUp(with _: NSEvent) { stage.change { $0.release() } }
-    private func point(_ event: NSEvent) { stage.change { $0.point(at: place(ofWindow: event.locationInWindow)) } }
+    private func point(_ event: NSEvent) {
+        let place = place(ofWindow: event.locationInWindow)
+        stage.change { $0.point(at: place) }
+    }
 }
 
 /// Where the face is while it is not on its seat: in front of the composer, whose size this has.

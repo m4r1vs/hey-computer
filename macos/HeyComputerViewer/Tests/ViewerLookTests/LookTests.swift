@@ -1,4 +1,4 @@
-import CoreGraphics
+import AppKit
 @testable import ViewerLook
 import XCTest
 
@@ -8,6 +8,24 @@ final class LookTests: XCTestCase {
         XCTAssertEqual(Look.face.outlines["cookie9"]?.count, 240)
         XCTAssertEqual(Look.turn.needsYou.dark.mark, .init(red: 0xd5 / 255, green: 0xcb / 255, blue: 1))
         XCTAssertFalse(FacePicture(Face(seed: 1), size: 50).eyes.isEmpty)
+    }
+
+    /// Wrong: asks the wave where the pointer is while it changes the wave, which ends the app.
+    @MainActor func testTheFaceTakesThePointer() throws {
+        let stage = ComposerStage()
+        let view = SeatView(stage)
+        view.frame = CGRect(x: 0, y: 0, width: 600, height: 60)
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(.mouseEvent(
+                with: type, location: CGPoint(x: 40, y: 50), modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+                eventNumber: 0, clickCount: 1, pressure: 1
+            ))
+        }
+        try view.mouseMoved(with: event(.mouseMoved))
+        try view.mouseDown(with: event(.leftMouseDown))
+        try view.mouseDragged(with: event(.leftMouseDragged))
+        try view.mouseUp(with: event(.leftMouseUp))
+        _ = view.hitTest(CGPoint(x: 40, y: 50))
     }
 
     /// Whatever happens and whenever: the face is never in another place from one picture to the next, and never
