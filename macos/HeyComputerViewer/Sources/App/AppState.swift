@@ -755,14 +755,8 @@ public final class AppState {
         !composerText.allSatisfy(\.isWhitespace) || !attachments.isEmpty || askContext?.defaultPrompt != nil
     }
 
-    /// The one button offers to dictate: there is nothing to send and nothing to stop.
-    var canListen: Bool {
-        voice != nil && (isAwaitingAnswer && attachments.isEmpty ? composerText.allSatisfy(\.isWhitespace) : !isStreaming && !hasSomethingToSend)
-    }
-
     /// What Return does in the composer, and its one button. With `nudge`, Computer leaves what it does.
     public func submit(nudge: Bool = false) async {
-        await voice?.finishDictation(into: self)
         if isAwaitingAnswer, attachments.isEmpty, opening == nil, let question = conversation.openQuestion {
             await answer(question.conversation)
         } else if isStreaming, !nudge, attachments.isEmpty {

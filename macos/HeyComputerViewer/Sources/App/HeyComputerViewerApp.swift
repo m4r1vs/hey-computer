@@ -727,7 +727,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func hideWindow() {
-        voice.cancelDictation(into: appState)
         mainWindow?.orderOut(nil)
         appState.setWindowVisible(false)
     }

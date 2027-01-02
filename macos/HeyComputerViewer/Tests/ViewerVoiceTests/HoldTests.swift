@@ -7,7 +7,7 @@ import Testing
 struct VoiceFixtureTests {
     private struct Fixture: Decodable {
         struct Step: Decodable {
-            let event: [String: Value], phase: Value, words: String, level: Double?
+            let event: [String: Value], phase: Value, words: String
         }
 
         struct Case: Decodable {
@@ -49,7 +49,6 @@ struct VoiceFixtureTests {
         switch string("event") {
         case "down": return .down
         case "open": return .open
-        case "level": return .level(event["level"]?.double ?? 0)
         case "words": return .words(final: string("final"), live: string("live"))
         case "up": return HoldVerdict(rawValue: string("verdict")).map { .up($0) }
         case "text": return .text(string("text"))
@@ -68,7 +67,7 @@ struct VoiceFixtureTests {
             case .failed(let reason): .fields(["failed": .text(reason.rawValue)])
             default: .text("\(state.phase)")
             }
-            #expect(phase == step.phase && state.words == step.words && state.level == step.level ?? 0, "after \(step.event)")
+            #expect(phase == step.phase && state.words == step.words, "after \(step.event)")
         }
     }
 
@@ -80,7 +79,7 @@ struct VoiceFixtureTests {
             let goes: Value = switch Destination(prompt: place(one.overlay), window: place(one.window)) {
             case .answer(let conversation, let inWindow):
                 .fields(["answer": .number(Double(conversation)), "inWindow": .flag(inWindow)])
-            case .conversation(let turn, _): .fields(["turn": .number(Double(turn))])
+            case .conversation(let turn): .fields(["turn": .number(Double(turn))])
             case .new: .text("new")
             }
             #expect(goes == one.goes, "\(one.why)")
@@ -123,18 +122,5 @@ struct LanguageChoiceTests {
         #expect(choice.now?.text == "Hello")
         choice.take("Hallo", isFinal: false, confidence: nil, from: .de)
         #expect(choice.now?.text == "Hallo")
-    }
-}
-
-struct LoudnessTests {
-    @Test func itIsToldAtMostThirtyTimesASecond() {
-        var loudness = Loudness()
-        let start = ContinuousClock.now
-        let told = (0..<200).compactMap { loudness.take([3000, -3000], at: start + .milliseconds($0 * 5)) }
-        #expect(told.count <= 30 && told.count >= 24)
-        // A loud sound between two of them is not lost, and silence comes slowly.
-        #expect(loudness.take([.max, .min], at: start + .milliseconds(996)) == nil)
-        #expect(loudness.take([0], at: start + .milliseconds(1100)) == 1)
-        #expect(loudness.take([0], at: start + .milliseconds(1200)) == 0.8)
     }
 }

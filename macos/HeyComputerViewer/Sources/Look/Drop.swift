@@ -64,8 +64,6 @@ struct Drop {
     /// It comes up in the drop from under the wave, and lies behind everything on its way over the edge.
     private var isUnder = false
     private(set) var isBehind = false
-    /// The voice, from 0 to 1.
-    var level = 0.0
     var isStill = false
 
     /// From 0, the drop, to 1, the composer.
@@ -98,7 +96,7 @@ struct Drop {
     /// The drop becomes the composer. `isQuick` if nothing was said.
     mutating func becomeField(isQuick: Bool) {
         let drop = drop, y = drop.rect.midY
-        (isHeld, isUnder, next, level) = (false, false, nil, 0)
+        (isHeld, isUnder, next) = (false, false, nil)
         out.go(to: 1, isStill: isStill)
         torn.go(to: 1, ms: 280, isStill: isStill)
         flow.kind = (isQuick ? Self.quick : Self.flows).spring
@@ -135,7 +133,7 @@ struct Drop {
 
     /// The drop goes back into the menu bar.
     mutating func leave() {
-        (isHeld, next, level) = (false, nil, 0)
+        (isHeld, next) = (false, nil)
         hold(.zero)
         torn.go(to: 1, ms: 280, isStill: isStill)
         out.kind = Self.withdraw.spring
@@ -174,11 +172,11 @@ struct Drop {
 
     /// A ball, with the words in it to the left of its place.
     private var drop: Body {
-        let size = min(1, max(0, out.value * 1.25)), high = size * (1 + 0.07 * level * size), half = Self.ball
+        let size = min(1, max(0, out.value * 1.25)), half = Self.ball
         let wide = (2 * half + max(0, wide.value)) * size, y = mix(icon.y, roof + Self.rest, out.value)
         return Body(
-            rect: CGRect(x: icon.x + half * size - wide, y: y - half * high, width: wide, height: max(2 * half, tall.value) * high),
-            radius: half * high
+            rect: CGRect(x: icon.x + half * size - wide, y: y - half * size, width: wide, height: max(2 * half, tall.value) * size),
+            radius: half * size
         )
     }
 
@@ -199,7 +197,7 @@ struct Drop {
     /// What stays in the menu bar while the drop hangs on to it, from 0 to 1. The system melts both into one.
     var root: Double { min(1, out.value * 5) * (1 - torn.value) * (1 - part) }
 
-    private var faceInDrop: Double { mix(Self.inBar, Self.inDrop, min(1, max(0, out.value))) * (1 + 0.12 * level) }
+    private var faceInDrop: Double { mix(Self.inBar, Self.inDrop, min(1, max(0, out.value))) }
 
     /// The face outside of the wave. The jumps are thrown, not drawn.
     mutating func face() -> WaveBar.Place {

@@ -72,8 +72,6 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
     public struct Composer: Decodable, Equatable, Sendable {
         public let send: String
         public let stop: String
-        public let dictate: String
-        public let stopDictating: String
         public let listening: String
         public let writingDown: String
         public let nothingHeard: String

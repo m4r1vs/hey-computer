@@ -179,7 +179,6 @@ final class PromptController {
         guard scene.isOpen else { return }
         // What began here ends here, and the microphone with it.
         appState.voice?.cancelled()
-        appState.voice?.cancelDictation(into: appState)
         leave(hasAnswer: appState.hasThread)
     }
 
@@ -197,15 +196,6 @@ final class PromptController {
             if self.appState.conversation.view.focusedCard?.showOwnPage() != true { self.close() }
             return true
         })
-        // In the empty field, where the button offers to dictate.
-        panel.holdsSpace = { [weak self] in
-            guard let self, let panel = self.panel else { return false }
-            return scene.isOpen && panel.firstResponder is NSText && appState.canListen && appState.voice?.hold.isHeld == false
-        }
-        panel.onSpace = { [weak self] isDown in
-            if isDown { self?.appState.voice?.pressed(isSpace: true) } else { self?.appState.voice?.released() }
-        }
-        panel.onSpaceLost = { [weak self] in self?.appState.voice?.cancelled() }
         let host = NSHostingView(rootView: PromptView(appState: appState, scene: scene))
         host.sizingOptions = []
         panel.contentView = host
@@ -242,13 +232,6 @@ final class PromptController {
 final class PromptPanel: NSPanel {
     /// True for a key that it has taken, before the field gets it.
     private let onKey: (NSEvent) -> Bool
-    /// Whether Space is the key to speak now, and that it went down or up.
-    var holdsSpace: () -> Bool = { false }
-    var onSpace: (_ isDown: Bool) -> Void = { _ in }
-    /// The keyboard went elsewhere while it was down.
-    var onSpaceLost: () -> Void = {}
-    private var isHoldingSpace = false
-
     init(title: String, onKey: @escaping (NSEvent) -> Bool) {
         self.onKey = onKey
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -274,33 +257,12 @@ final class PromptPanel: NSPanel {
 
     override var canBecomeKey: Bool { takesInput }
 
-    override func resignKey() {
-        super.resignKey()
-        // Somebody else sees it go up.
-        if isHoldingSpace {
-            isHoldingSpace = false
-            onSpaceLost()
-        }
-    }
-
     /// Escape closes it from wherever the focus is, unless it ends a composed character.
     override func sendEvent(_ event: NSEvent) {
         let isComposing = (firstResponder as? NSTextInputClient)?.hasMarkedText() == true
-        if event.type == .keyUp, event.keyCode == 49, isHoldingSpace {
-            isHoldingSpace = false
-            return onSpace(false)
-        }
         guard event.type == .keyDown, !isComposing else {
             super.sendEvent(event)
             return
-        }
-        if event.keyCode == 49 {
-            // The keyboard repeats a key that is held.
-            if isHoldingSpace { return }
-            if event.modifierFlags.isDisjoint(with: [.command, .control, .option, .shift]), holdsSpace() {
-                isHoldingSpace = true
-                return onSpace(true)
-            }
         }
         if !onKey(event), !handleControl(event) {
             super.sendEvent(event)

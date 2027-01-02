@@ -9,7 +9,7 @@ import ViewerLook
 @testable import ViewerVoice
 import XCTest
 
-/// Opens at once and gives one loud moment.
+/// Opens at once.
 final class ReadySource: SoundSource {
     private let on = OSAllocatedUnfairLock(initialState: false)
     var isOn: Bool { on.withLock { $0 } }
@@ -157,10 +157,10 @@ final class VoiceControllerTests: XCTestCase {
         state.conversation.state.items.compactMap { if case .turn(let turn) = $0 { turn.turn } else { nil } }
     }
 
-    private func hold(_ text: String, isSpace: Bool = false, line: UInt = #line) async throws {
+    private func hold(_ text: String, line: UInt = #line) async throws {
         words = text
         let now = ContinuousClock.now
-        controller.pressed(at: now, isSpace: isSpace)
+        controller.pressed(at: now)
         XCTAssertTrue(controller.hold.isHeld, line: line)
         try await until("the words are there", line: line) { text.isEmpty || !controller.hold.live.isEmpty }
         controller.released(at: now + .milliseconds(700))
@@ -235,23 +235,6 @@ final class VoiceControllerTests: XCTestCase {
         XCTAssertTrue(turns(prompt).isEmpty && turns(window).isEmpty)
     }
 
-    /// The key that works everywhere begins another conversation, and Space in the prompt goes on with that one.
-    func testSpaceGoesOnWithTheConversationInThePrompt() async throws {
-        try await hold("only code")
-        try await untilAnswered(prompt, 1)
-        places.prompt = .init(turn: prompt.lastTurnId, hasFocus: true)
-        places.window = .init(turn: 7)
-        try await hold("and back", isSpace: true)
-        try await untilAnswered(prompt, 2)
-        XCTAssertEqual(turns(prompt).map(\.prompt), ["only code", "and back"])
-        // A short one is no more than that.
-        moments = []
-        let now = ContinuousClock.now
-        controller.pressed(at: now, isSpace: true)
-        controller.released(at: now + .milliseconds(120))
-        XCTAssertEqual(moments, [.held, .thrownAway])
-    }
-
     func testSilenceChangesNothingInAnOpenField() async throws {
         places.prompt = .init(hasFocus: true)
         try await hold("")
@@ -311,55 +294,6 @@ final class VoiceControllerTests: XCTestCase {
         XCTAssertEqual(toasts(window), [])
     }
 
-    func testDictationGoesIntoTheField() async throws {
-        window.composerText = "Please"
-        words = "tell me of the ferry"
-        controller.toggleDictation(into: window)
-        XCTAssertTrue(controller.isDictating(into: window) && !controller.isDictating(into: prompt))
-        try await until("live words") { window.composerText == "Please tell me" }
-        // It is no hold of the key.
-        XCTAssertEqual(controller.hold.phase, .idle)
-        controller.toggleDictation(into: window)
-        try await until("all words") { window.composerText == "Please tell me of the ferry" }
-        XCTAssertFalse(controller.isDictating(into: window))
-
-        // Escape takes them back.
-        window.composerText = ""
-        controller.toggleDictation(into: window)
-        try await until("live words") { window.composerText == "tell me" }
-        XCTAssertTrue(controller.escape())
-        XCTAssertEqual(window.composerText, "")
-        XCTAssertFalse(controller.isDictating(into: window))
-    }
-
-    /// In the field itself, before a word was heard.
-    func testTypingEndsADictation() async throws {
-        let host = NSHostingView(rootView: FloatingComposerView(appState: window, stage: ComposerStage()) { _ in })
-        let page = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 200), styleMask: [.borderless], backing: .buffered, defer: false)
-        page.isReleasedWhenClosed = false
-        page.contentView = host
-        host.layoutSubtreeIfNeeded()
-        func find(_ view: NSView) -> NSTextView? { view as? NSTextView ?? view.subviews.lazy.compactMap(find).first }
-        let field = try XCTUnwrap(find(host))
-
-        controller.toggleDictation(into: window)
-        XCTAssertTrue(microphone.isOn)
-        field.insertText("No", replacementRange: NSRange(location: NSNotFound, length: 0))
-        XCTAssertFalse(microphone.isOn || controller.isDictating(into: window))
-        XCTAssertEqual(window.composerText, "No")
-    }
-
-    /// As the prompt does when it closes, and the window when it is hidden.
-    func testTheMicrophoneClosesWithThePageThatIsDictatedInto() {
-        prompt.composerText = "Please"
-        controller.toggleDictation(into: prompt)
-        controller.cancelDictation(into: window)
-        XCTAssertTrue(microphone.isOn)
-        controller.cancelDictation(into: prompt)
-        XCTAssertFalse(microphone.isOn || controller.isDictating(into: prompt))
-        XCTAssertEqual(prompt.composerText, "Please")
-    }
-
     /// Before a word was heard, and with words that are for the window.
     func testEscapeAfterTheReleaseThrowsTheWordsAwayToo() async throws {
         let now = ContinuousClock.now
@@ -376,17 +310,6 @@ final class VoiceControllerTests: XCTestCase {
         XCTAssertEqual(controller.hold.phase, .cancelled)
         XCTAssertTrue(turns(prompt).isEmpty && turns(window).isEmpty)
         XCTAssertFalse(controller.escape())
-    }
-
-    func testReturnSendsTheLastWordsToo() async throws {
-        words = "and back"
-        controller.toggleDictation(into: window)
-        await window.submit()
-        try await untilAnswered(window, 1)
-        XCTAssertEqual(turns(window)[0].prompt, "and back")
-        XCTAssertEqual(window.composerText, "")
-        // It was sent by hand, as any text in the field.
-        XCTAssertEqual(voice.said, [])
     }
 
     func testAQuestionOnTheScreenIsAnswered() async throws {

@@ -209,7 +209,6 @@ private struct ComposerTextView: NSViewRepresentable {
     let onNudge: () -> Void
     let onAttachItems: ([ComposerAttachment]) -> Void
     let onCaret: (CGPoint) -> Void
-    let onEdit: () -> Void
 
     private static let minHeight: CGFloat = 26
     private static let maxHeight: CGFloat = 160
@@ -318,7 +317,6 @@ private struct ComposerTextView: NSViewRepresentable {
             let latest = textView.string
             if parent.text != latest {
                 parent.text = latest
-                parent.onEdit()
             }
             textView.notifyHeight()
         }
@@ -327,14 +325,13 @@ private struct ComposerTextView: NSViewRepresentable {
 
 /// The one button of the composer.
 enum ComposerAction: Equatable {
-    case send, queue, stop, answer, dictate, stopDictating
+    case send, queue, stop, answer
 
     var symbol: String {
         switch self {
         case .send, .answer: "arrow.up"
         case .queue: "clock"
-        case .stop, .stopDictating: "stop.fill"
-        case .dictate: "microphone.fill"
+        case .stop: "stop.fill"
         }
     }
 
@@ -344,8 +341,6 @@ enum ComposerAction: Equatable {
         case .queue: copy.composer.queue
         case .stop: copy.composer.stop
         case .answer: copy.turn.sendAnswer
-        case .dictate: copy.composer.dictate
-        case .stopDictating: copy.composer.stopDictating
         }
     }
 
@@ -354,7 +349,7 @@ enum ComposerAction: Equatable {
         switch self {
         case .send, .answer: "\(name(copy)) (↩)"
         case .queue: "\(name(copy)) (↩)\n\(copy.composer.nudge) (⌥↩)"
-        case .stop, .dictate, .stopDictating: name(copy)
+        case .stop: name(copy)
         }
     }
 }
@@ -456,10 +451,10 @@ private struct WordsOnTheirWay: ViewModifier {
 /// What the face and the wave know of the conversation.
 private struct ComposerMoment: Equatable {
     var page = 0
-    var isHeard = false, isVain = false, isAsked = false, isWorking = false, isAnswering = false, hasText = false
+    var isVain = false, isAsked = false, isWorking = false, isAnswering = false, hasText = false
 
     func state(_ ended: WaveBar.State) -> WaveBar.State {
-        isVain ? .stopped : isHeard ? .listening : isAsked ? .question : isWorking ? isAnswering ? .answering : .thinking : hasText ? .typing : ended
+        isVain ? .stopped : isAsked ? .question : isWorking ? isAnswering ? .answering : .thinking : hasText ? .typing : ended
     }
 
     /// How the last turn ended, until something else is done. What was over before the page came is no news.
@@ -498,21 +493,16 @@ struct FloatingComposerView: View {
 
     /// What the one button does now.
     private var action: ComposerAction {
-        if isDictating { return .stopDictating }
-        if let heard { return heard.isOver ? .send : .dictate }
-        if appState.canListen { return .dictate }
-        // To stop is in the menu then. A question is answered by voice as well.
+        if heard != nil { return .send }
+        // To stop is in the menu then.
         if appState.isAwaitingAnswer, appState.attachments.isEmpty { return hasText ? .answer : .send }
         guard appState.isStreaming else { return .send }
         return appState.hasSomethingToSend ? .queue : .stop
     }
 
-    private var isDictating: Bool { appState.voice?.isDictating(into: appState) == true }
-
-    private var canAct: Bool { heard == nil && [.stop, .dictate, .stopDictating].contains(action) || !appState.isCardStarting && appState.hasSomethingToSend && heard == nil }
+    private var canAct: Bool { heard == nil && (action == .stop || !appState.isCardStarting && appState.hasSomethingToSend) }
 
     private var placeholderText: String {
-        if isDictating { return appState.copy.composer.listening }
         if let heard { return heard.isOver ? appState.copy.composer.writingDown : appState.copy.composer.listening }
         if appState.isAwaitingAnswer { return appState.copy.turn.answerHint }
         if appState.isStreaming { return appState.copy.ask.queuePlaceholder }
@@ -521,9 +511,8 @@ struct FloatingComposerView: View {
 
     private var moment: ComposerMoment {
         ComposerMoment(
-            page: appState.page.number, isHeard: isDictating || heard?.isOver == false,
-            isVain: heard?.isWord == true, isAsked: appState.isAwaitingAnswer,
-            isWorking: appState.isWorking, isAnswering: appState.isAnswering, hasText: !appState.composerText.isEmpty || heard?.isOver == true
+            page: appState.page.number, isVain: heard?.isWord == true, isAsked: appState.isAwaitingAnswer,
+            isWorking: appState.isWorking, isAnswering: appState.isAnswering, hasText: heard?.isOver ?? !appState.composerText.isEmpty
         )
     }
 
@@ -597,8 +586,7 @@ struct FloatingComposerView: View {
                         onAttachItems: { newItems in
                             appendAttachments(newItems)
                         },
-                        onCaret: { stage.look(atCaret: $0) },
-                        onEdit: { appState.voice?.cancelDictation(into: appState) }
+                        onCaret: { stage.look(atCaret: $0) }
                     )
                     .frame(height: heard == nil ? editorHeight : 28)
                     .opacity(heard == nil ? 1 : 0)
@@ -674,21 +662,16 @@ struct FloatingComposerView: View {
         }
         .onChange(of: heard.map { Way.inDrop($0.size, font: $0.font.pointSize) } ?? .zero) { stage.hold($1) }
         .onChange(of: appState.stepCount) { stage.step() }
-        .onAppear { stage.level = { appState.voice?.level(into: appState) ?? 0 } }
     }
 
     // MARK: - Subviews
 
     private var button: some View {
-        let isStop = action == .stop || action == .stopDictating
+        let isStop = action == .stop
         let isFilled = canAct && !isStop
         return Button {
-            if action == .dictate || action == .stopDictating {
-                appState.voice?.toggleDictation(into: appState)
-                return
-            }
             Task {
-                if action == .stop { await appState.cancelActiveStream() } else { await appState.submit() }
+                if isStop { await appState.cancelActiveStream() } else { await appState.submit() }
             }
         } label: {
             Group {

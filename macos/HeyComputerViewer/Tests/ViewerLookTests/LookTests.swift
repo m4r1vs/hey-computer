@@ -33,7 +33,7 @@ final class LookTests: XCTestCase {
     func testTheFaceNeverJumpsFromOnePictureToTheNext() {
         var chance = Chance(state: 3)
         var bar = WaveBar(seed: 3)
-        let states: [WaveBar.State] = [.rest, .typing, .listening, .thinking, .question, .answering, .answer, .stopped]
+        let states: [WaveBar.State] = [.rest, .typing, .thinking, .question, .answering, .answer, .stopped]
         for _ in 0..<300 {
             bar.show(states.randomElement(using: &chance)!)
             if Bool.random(using: &chance) { bar.step() }
@@ -105,7 +105,7 @@ final class LookTests: XCTestCase {
     }
 
     /// With the keyboard it lives on at rest. Without it there is no picture, and none for a pointer either that
-    /// was there before, but it moves while Computer works or listens.
+    /// was there before, but it moves while Computer works.
     func testItHoldsStillAtRestWithoutTheKeyboard() {
         var bar = WaveBar(seed: 3)
         bar.show(.rest)
@@ -115,7 +115,7 @@ final class LookTests: XCTestCase {
         bar.hasKeyboard = false
         bar.advance(5)
         XCTAssertEqual(bar.pace, .infinity)
-        for state in [WaveBar.State.thinking, .answering, .listening] {
+        for state in [WaveBar.State.thinking, .answering] {
             bar.show(state)
             bar.advance(5)
             XCTAssertLessThan(bar.pace, 0.02, "\(state)")
@@ -133,5 +133,19 @@ final class LookTests: XCTestCase {
         XCTAssertLessThanOrEqual(bar.pace, 0.1)
         bar.isStill = true
         XCTAssertEqual(bar.pace, .infinity)
+    }
+
+    /// The drop never has the keyboard, and a face that is held there for a minute is no picture of one.
+    func testItLivesInTheDrop() {
+        var bar = WaveBar(seed: 3)
+        bar.hasKeyboard = false
+        bar.carry(.init(x: 0, y: 0))
+        var looks: Set<Double> = []
+        for _ in 0..<600 {
+            bar.advance(0.02)
+            looks.insert(bar.face.pupils.value.x)
+        }
+        XCTAssertGreaterThan(looks.count, 10)
+        XCTAssertEqual(bar.state, .rest)
     }
 }

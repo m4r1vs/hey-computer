@@ -175,23 +175,18 @@ final class WindowGallery: XCTestCase {
         await state.bridge.stop()
     }
 
-    /// The button of an empty composer, and with words coming in, and an answer that is read aloud.
+    /// The voice: an answer that is read aloud, and a key that cannot be seen.
     private static func speak(_ state: AppState, draw: (String) async throws -> Void) async throws {
         let settings = try XCTUnwrap(UserDefaults(suiteName: "hc-gallery"))
         defer { settings.removePersistentDomain(forName: "hc-gallery") }
-        let words = OSAllocatedUnfairLock(initialState: "Which one is less crowded?")
         let voice = VoiceController(
             window: state, prompt: AppState(isPrompt: true),
             surroundings: .init(places: { (nil, nil) }, show: { _ in }, settle: {}, hasKeyboard: { true }, explain: { _, _ in }),
-            settings: settings, source: ReadySource(), makeEar: { ToldEar(words) }, voice: SilentVoice(),
+            settings: settings, source: ReadySource(), makeEar: { ToldEar(.init(initialState: "")) }, voice: SilentVoice(),
             tap: HoldKeyTap(isAllowed: { false })
         )
-        try await draw("voice")
-        voice.toggleDictation(into: state)
-        // Dictation stops what is read, so the two are together only here, to be seen in one picture.
         voice.reader.read(["It leaves at nine."], in: .en, of: SpokenAnswers.name(ofTurn: 3), isWhole: true)
-        try await draw("dictating")
-        _ = voice.escape()
+        try await draw("reading")
         voice.start()
         state.conversation.view.scroll(to: .y(150))
         try await draw("no-key")

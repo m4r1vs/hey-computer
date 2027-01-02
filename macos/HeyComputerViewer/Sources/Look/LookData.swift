@@ -31,9 +31,9 @@ struct FaceLook: Decodable, Sendable {
         let leftBrow, rightBrow: String
     }
 
-    /// `lifts` are the brows, `frown` turns their inner ends down, `open` is the height of the pupils, `tilt`
-    /// turns the whole face, and by `voice` the brows go up at the loudest.
-    struct MoodLook: Decodable, Sendable { let lifts: [Double]; let frown, open, tilt, voice: Double }
+    /// `lifts` are the brows, `frown` turns their inner ends down, `open` is the height of the pupils,
+    /// and `tilt` turns the whole face.
+    struct MoodLook: Decodable, Sendable { let lifts: [Double]; let frown, open, tilt: Double }
     /// For so long it looks like that, and then goes on to the next one.
     struct Beat: Decodable, Sendable { let mood: Mood; let ms: Double; let look: CGPoint }
     struct Reactions: Decodable, Sendable { let nod, surprise, offence: [Beat] }
@@ -74,12 +74,11 @@ struct TurnLook: Decodable, Sendable {
     /// What a step does to the crest.
     struct Jump: Decodable, Sendable { let height, velocity, damping, stiffness: Double }
     struct Flow: Decodable, Sendable { let running, drifting, glide: Double }
-    struct Vessel: Decodable, Sendable { let speed, pull, damping, stopped, give, most, least, listening: Double }
+    struct Vessel: Decodable, Sendable { let speed, pull, damping, stopped, give, most, least: Double }
     /// Each of `lifts` is a place beside the middle, a width and a height, and `push` a width and a speed.
     struct Splash: Decodable, Sendable { let lifts: [[Double]]; let push: [Double] }
     struct Bump: Decodable, Sendable { let height, width: Double }
     struct Splashes: Decodable, Sendable { let `in`, swell, out: Splash; let `catch`: Bump }
-    struct Voice: Decodable, Sendable { let loud, rippleMs, steady, floodMs, ebbMs: Double }
     struct NeedsYou: Decodable, Sendable { let light, dark: NeedsYouColors }
 
     let wave: Wave
@@ -87,7 +86,6 @@ struct TurnLook: Decodable, Sendable {
     let vessel: Vessel
     let splash: Splashes
     let step: Bump
-    let voice: Voice
     let needsYou: NeedsYou
 }
 

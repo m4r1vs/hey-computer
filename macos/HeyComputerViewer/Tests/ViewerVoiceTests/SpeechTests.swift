@@ -72,7 +72,7 @@ struct SpeechTests {
         }
         listener.prepare()
         let log = Log()
-        listener.begin(isKey: true) { log.events.append(($0.what, .now)) }
+        listener.begin { log.events.append(($0.what, .now)) }
         try await Task.sleep(for: .milliseconds(samples.count / 16))
         let up = ContinuousClock.now
         listener.end()
@@ -101,7 +101,7 @@ struct SpeechTests {
         }
     }
 
-    @Test func wordsAndLoudnessComeWhileSomebodySpeaks() async throws {
+    @Test func wordsComeWhileSomebodySpeaks() async throws {
         let events = try await hold(
             "Please move the meeting to Thursday and tell me when the train leaves.", voice: "Samantha", last: .en
         ).events
@@ -110,8 +110,6 @@ struct SpeechTests {
         #expect(events.first == .down)
         #expect(before.contains(.open))
         #expect(before.contains { if case .words(_, let live) = $0 { live.count > 10 } else { false } })
-        let levels = before.compactMap { if case .level(let level) = $0 { level } else { nil } }
-        #expect(levels.count > 20 && (levels.max() ?? 0) > 0.5 && (levels.min() ?? 1) >= 0)
     }
 
     @Test func aShortWordIsHeard() async throws {

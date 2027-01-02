@@ -3,8 +3,8 @@ import Observation
 import ViewerShared
 import ViewerVoice
 
-/// Everything about speaking to Computer that is not drawn: the key to hold, dictation into the
-/// composer, where the words go, the two sounds, and the spoken answers.
+/// Everything about speaking to Computer that is not drawn: the key to hold, where the words go, the
+/// two sounds, and the spoken answers.
 ///
 /// What is drawn reads `hold`, which has the states of the live feed of the Linux program, and `reader`.
 @MainActor
@@ -38,26 +38,7 @@ final class VoiceController {
         case failed(String)
     }
 
-    /// Dictation into a composer. Its words are in the field, and not in `hold`: on Linux too, what is
-    /// dictated into an app is not part of the feed.
-    @MainActor
-    final class Dictation {
-        private(set) weak var target: AppState?
-        /// What was typed before.
-        fileprivate let typed: String
-        /// What the field had last from here. If it has something else, somebody types.
-        fileprivate var shown: String
-        fileprivate(set) var level = 0.0
-        fileprivate var end: CheckedContinuation<Void, Never>?
-
-        fileprivate init(into target: AppState) {
-            self.target = target
-            (typed, shown) = (target.composerText, target.composerText)
-        }
-    }
-
     private(set) var hold = HoldState()
-    private(set) var dictation: Dictation?
     /// macOS does not let the app see the key while another one is in front.
     private(set) var lacksKey = false
 
@@ -72,13 +53,11 @@ final class VoiceController {
     @ObservationIgnored private let settings: UserDefaults
     @ObservationIgnored private let tap: HoldKeyTap
     @ObservationIgnored private var destination = Destination.new
-    @ObservationIgnored private var press = (began: ContinuousClock.now, isSpace: false, isShort: false)
+    @ObservationIgnored private var press = (began: ContinuousClock.now, isShort: false)
     @ObservationIgnored private var observers: [(NotificationCenter, any NSObjectProtocol)] = []
     @ObservationIgnored private var keys: Any?
     @ObservationIgnored private var waits: Task<Void, Never>?
 
-    /// Dictation can be longer than a request: nobody has to keep a key down.
-    private static let longestDictation: Duration = .seconds(300)
     nonisolated private static let language = "voiceLanguage"
     private static let declinedKey = "holdKeyDeclined"
 
@@ -245,15 +224,14 @@ final class VoiceController {
         }
     }
 
-    /// With Space it goes on with what the prompt shows.
-    func pressed(at time: ContinuousClock.Instant = .now, isSpace: Bool = false) {
+    func pressed(at time: ContinuousClock.Instant = .now) {
         // Else Computer hears itself.
         answers.silence()
         // What is on the screen now, not what is when the words are there.
         let places = surroundings.places()
-        destination = isSpace ? Destination(from: places.prompt) : Destination(prompt: places.prompt, window: places.window)
-        press = (time, isSpace, false)
-        listener.begin(isKey: true, at: time) { [weak self] in self?.take($0) }
+        destination = Destination(prompt: places.prompt, window: places.window)
+        press = (time, false)
+        listener.begin(at: time) { [weak self] in self?.take($0) }
     }
 
     func released(at time: ContinuousClock.Instant = .now) {
@@ -282,7 +260,7 @@ final class VoiceController {
         case .up(.tap):
             tap.endHold()
             // An open field closes with a tap, and a longer silence changes nothing there.
-            let isNothing = press.isSpace || !press.isShort && surroundings.places().prompt != nil
+            let isNothing = !press.isShort && surroundings.places().prompt != nil
             surroundings.show(isNothing ? .thrownAway : .tapped)
         case .text(let text):
             if text.isEmpty { fail(prompt.copy.composer.nothingHeard, wasHeard: true) } else { send(text, to: destination) }
@@ -292,7 +270,7 @@ final class VoiceController {
             guard let word = explain(reason) else { return surroundings.show(.thrownAway) }
             fail(word, wasHeard: wasHeard)
         case .cancelled: surroundings.show(.thrownAway)
-        case .level, .words: break
+        case .words: break
         }
     }
 
@@ -328,8 +306,7 @@ final class VoiceController {
             switch destination {
             case .answer(let conversation, let inWindow):
                 await answer(conversation, text, on: inWindow ? window : prompt)
-            case .conversation(let turn, let inWindow):
-                await (inWindow ? window : prompt).sendPromptText(text, to: .turn(turn), isSpoken: true)
+            case .conversation(let turn): await window.sendPromptText(text, to: .turn(turn), isSpoken: true)
             case .new:
                 if prompt.hasThread { prompt.leaveThread() }
                 // With what the prompt was opened for.
@@ -353,73 +330,6 @@ final class VoiceController {
         }
     }
 
-    // MARK: Into the composer
-
-    func isDictating(into state: AppState) -> Bool { dictation?.target === state }
-    func level(into state: AppState) -> Double {
-        if let dictation { return dictation.target === state ? dictation.level : 0 }
-        // The drop hears what is for the window too.
-        return state === prompt ? hold.level : 0
-    }
-
-    /// The one button of an empty composer, and the same button while it listens.
-    func toggleDictation(into state: AppState) {
-        if isDictating(into: state) { return listener.end() }
-        answers.silence()
-        let dictation = Dictation(into: state)
-        // Ends one into the other composer, with its words.
-        listener.begin(isKey: false, longest: Self.longestDictation) { [weak self] event in
-            if case .down = event.what { self?.dictation = dictation }
-            self?.take(event, of: dictation)
-        }
-    }
-
-    private func take(_ event: HoldEvent, of dictation: Dictation) {
-        switch event.what {
-        case .open: sounds.play(.listen)
-        case .words(let final, let live): write(HoldState.join(final, live), of: dictation)
-        case .text(let text):
-            if text.isEmpty, let state = dictation.target { state.showToast(state.copy.composer.nothingHeard) }
-            write(text, of: dictation)
-            end(dictation)
-        case .cancelled:
-            write("", of: dictation)
-            end(dictation)
-        case .failed(let reason):
-            end(dictation)
-            let page = dictation.target ?? window
-            if let word = explain(reason), reason != .microphone || Microphone.isAllowed { page.showToast(word, kind: .error) }
-        case .level(let level): dictation.level = level
-        case .down, .up: break
-        }
-    }
-
-    /// Somebody types, or the field is not to be seen any more.
-    func cancelDictation(into state: AppState) { if isDictating(into: state) { listener.cancel() } }
-
-    /// The words after what was typed before, in the place of those that were there. What somebody has typed
-    /// meanwhile stays as it is.
-    private func write(_ words: String, of dictation: Dictation) {
-        guard let state = dictation.target, state.composerText == dictation.shown else { return }
-        dictation.shown = Self.join(dictation.typed, words)
-        state.composerText = dictation.shown
-    }
-
-    private func end(_ dictation: Dictation) {
-        if self.dictation === dictation { self.dictation = nil }
-        dictation.end?.resume()
-        dictation.end = nil
-    }
-
-    /// What is sent has the last words too.
-    func finishDictation(into state: AppState) async {
-        guard let dictation, dictation.target === state, dictation.end == nil else { return }
-        await withCheckedContinuation {
-            dictation.end = $0
-            listener.end()
-        }
-    }
-
     private static func join(_ typed: String, _ words: String) -> String {
         guard !words.isEmpty else { return typed }
         return typed.isEmpty || typed.last?.isWhitespace == true ? typed + words : typed + " " + words
@@ -430,7 +340,7 @@ final class VoiceController {
     /// In a window of ours, before anything else gets it. True if there was something to stop.
     func escape() -> Bool {
         // With words for the prompt, Escape closes that, which throws them away as well.
-        if dictation != nil || hold.isHeld || hold.phase == .speech && destination.isInWindow {
+        if hold.isHeld || hold.phase == .speech && destination.isInWindow {
             listener.cancel()
             return true
         }

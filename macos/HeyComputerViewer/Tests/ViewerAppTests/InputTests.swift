@@ -186,9 +186,8 @@ final class InputTests: XCTestCase {
     func testThePrompt() async throws {
         state = try await WindowGallery.state(URL(fileURLWithPath: "/nowhere"), .list, in: FileManager.default.temporaryDirectory, isPrompt: true)
         let scene = PromptScene()
-        var keys: [UInt16] = [], spaces: [Bool] = []
+        var keys: [UInt16] = []
         let panel = PromptPanel(title: "") { keys.append($0.keyCode); return $0.keyCode == 53 }
-        (panel.holdsSpace, panel.onSpace) = ({ true }, { spaces.append($0) })
         let screens = NSScreen.screens.reduce(NSRect.zero) { $0.union($1.frame) }
         let frame = NSRect(x: screens.minX - 40_000, y: screens.minY - 40_000, width: 1_440, height: 860)
         panel.setFrame(frame, display: false)
@@ -230,17 +229,12 @@ final class InputTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(200))
         let field = try XCTUnwrap(find(ComposerNSTextView.self))
         panel.makeFirstResponder(field)
-        func send(_ type: NSEvent.EventType, _ code: UInt16, _ text: String, _ flags: NSEvent.ModifierFlags = [], isRepeat: Bool = false) throws {
+        func send(_ type: NSEvent.EventType, _ code: UInt16, _ text: String, _ flags: NSEvent.ModifierFlags = []) throws {
             panel.sendEvent(try XCTUnwrap(.keyEvent(
                 with: type, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: panel.windowNumber, context: nil,
-                characters: text, charactersIgnoringModifiers: text, isARepeat: isRepeat, keyCode: code
+                characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code
             )))
         }
-        try send(.keyDown, 49, " ")
-        try send(.keyDown, 49, " ", isRepeat: true)
-        try send(.keyUp, 49, " ")
-        XCTAssertEqual(spaces, [true, false])
-        panel.holdsSpace = { false }
         for (code, text, flags) in [(4, "h", []), (49, " ", []), (4, "h", []), (13, "w", .control), (123, "\u{F702}", .control), (0, "a", .control), (6, "z", .control), (53, "\u{1b}", [])]
             as [(UInt16, String, NSEvent.ModifierFlags)] {
             try send(.keyDown, code, text, flags)
