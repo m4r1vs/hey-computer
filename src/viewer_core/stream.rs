@@ -1039,7 +1039,8 @@ pub async fn queue_prompt_async(
         reply_to: Some(conversation_id),
         interrupt: false,
         thread_hop: 0,
-        stream: false,
+        // Else the daemon reads the answer as well
+        stream: source == InputSource::Voice,
         distill: false,
         schedule_id: None,
         automated: false,
