@@ -13,13 +13,6 @@ struct Face {
         case toward(CGPoint)
     }
 
-    enum Idle {
-        case alive
-        /// The same behind the edge of a bar, where a new outline would hardly be seen.
-        case seated
-        case nothing
-    }
-
     private enum Pastime: Equatable { case wait, hold, ponder(Int) }
     private enum Blink: Equatable { case open, closing(again: Bool), opening(again: Bool) }
 
@@ -32,7 +25,6 @@ struct Face {
     /// How long it looks at where a press or the pointer was.
     private static let pressed = 0.7, pointed = 1.5
     private static let rest = (glances: 4.0, ponders: 2.0)
-    private static let drifts = ["cookie9", "cookie12", "cookie7"], poked = ["cookie6", "sunny", "pentagon"]
 
     private let look = Look.face
     private(set) var now = 0.0
@@ -57,9 +49,10 @@ struct Face {
     }
     /// How loud the voice is, from 0 to 1. Only some moods show it.
     var level = 0.0 { didSet { if level != oldValue { aim() } } }
-    var idle: Idle {
+    /// It blinks, looks around and turns, all by itself.
+    var isAlive: Bool {
         didSet {
-            guard idle != oldValue else { return }
+            guard isAlive != oldValue else { return }
             live()
             aim()
         }
@@ -85,25 +78,21 @@ struct Face {
     private(set) var near, leftLift, rightLift, frown, open, tilt, press, loud: Sprung
     private(set) var blink = Eased(1)
     private var blinking = Blink.open
-    private var outline = "cookie9"
-    private var outlines: (from: [Double], to: [Double])
-    private var morph: Sprung
     /// Turns of the body so far, and how fast it turns.
     private(set) var turned = 0.0
     private var turning = 0.0
 
     private var pastime = Pastime.wait
-    private var blinkDue, outlineDue, pastimeDue, beatDue, restDue, forgetDue: Double?
+    private var blinkDue, pastimeDue, beatDue, restDue, forgetDue: Double?
 
     /// The same `seed` blinks at the same times.
-    init(seed: UInt64, idle: Idle, isStill: Bool = false) {
+    init(seed: UInt64, isAlive: Bool = true, isStill: Bool = false) {
         let springs = look.springs
-        (chance, self.idle, self.isStill) = (Chance(state: seed), idle, isStill)
+        (chance, self.isAlive, self.isStill) = (Chance(state: seed), isAlive, isStill)
         (pupils, brows, lean) = (.init(springs.pupils, 0.008), .init(springs.brows, 0.008), .init(springs.lean, 0.02))
         (leftLift, rightLift, frown) = (.init(0, springs.mood, 0.1), .init(0, springs.mood, 0.1), .init(0, springs.mood, 0.05))
         (near, open, tilt) = (.init(0, springs.near, 0.002), .init(1, springs.quick, 0.002), .init(0, springs.lean, 0.02))
-        (press, loud, morph) = (.init(0, springs.quick, 0.002), .init(0, springs.quick, 0.002), .init(1, springs.mood, 0.002))
-        outlines = (look.outlines["cookie9"]!, look.outlines["cookie9"]!)
+        (press, loud) = (.init(0, springs.quick, 0.002), .init(0, springs.quick, 0.002))
         live()
     }
 
@@ -140,7 +129,6 @@ struct Face {
         isPressed = false
         pokes = now - lastPoke < Self.pokes.within ? pokes + 1 : 1
         lastPoke = now
-        if idle == .alive { change(to: Self.poked, look.springs.mood) }
         react(pokes < Self.pokes.offend ? look.reactions.surprise : look.reactions.offence)
         forgetDue = now + Self.pressed
     }
@@ -160,7 +148,7 @@ struct Face {
 
     // MARK: Life
 
-    private var lives: Bool { !isStill && idle != .nothing }
+    private var lives: Bool { !isStill && isAlive }
     /// Only a calm face looks around. All other moods have something to do.
     private func pastimes(of mood: Mood) -> [CGPoint] {
         switch mood {
@@ -174,7 +162,6 @@ struct Face {
     private mutating func live() {
         (blinkDue, pastimeDue, glance) = (nil, nil, .zero)
         if lives { planBlink() } else { (blink, blinking) = (Eased(1), .open) }
-        outlineDue = lives && idle == .alive ? now + look.life.shapeMs / 1000 : nil
         if mood == .thinking, lives { ponder(Int.random(in: 0..<look.life.ponders.count, using: &chance)) }
         if mood == .calm, lives { planGlance() }
         wake()
@@ -234,24 +221,6 @@ struct Face {
         restDue = lives ? now + look.life.restAfterMs / 1000 : nil
     }
 
-    /// Goes to the outline that comes after its own.
-    private mutating func change(to names: [String], _ kind: SpringLook) {
-        outlines.from = radii
-        outline = names[((names.firstIndex(of: outline) ?? -1) + 1) % names.count]
-        outlines.to = look.outlines[outline]!
-        morph.jump(to: 0)
-        morph.kind = kind.spring
-        morph.go(to: 1, isStill: isStill)
-    }
-
-    /// From one outline to another over a round one: two rhythms of lobes at once look like a dent.
-    var radii: [Double] {
-        let way = morph.value, round = 0.46
-        if way == 1 { return outlines.to }
-        let old = max(0, min(1, 1 - way * 1.8)), new = max(0, min(1.4, (way - 0.25) / 0.75))
-        return zip(outlines.from, outlines.to).map { max(0.3, min(0.6, round + old * ($0 - round) + new * ($1 - round))) }
-    }
-
     // MARK: Springs
 
     /// The mood that shows.
@@ -291,10 +260,9 @@ struct Face {
 
     // MARK: Time
 
-    private var drifts: Bool { morph.isMoving && morph.kind == look.springs.drift.spring }
     private var hurries: Bool {
         pupils.isMoving || brows.isMoving || lean.isMoving || near.isMoving || leftLift.isMoving || rightLift.isMoving
-            || frown.isMoving || open.isMoving || tilt.isMoving || press.isMoving || blinking != .open || morph.isMoving && !drifts
+            || frown.isMoving || open.isMoving || tilt.isMoving || press.isMoving || blinking != .open
     }
     private var turns: Bool { lives && !isResting || turning > 0.02 }
 
@@ -303,7 +271,7 @@ struct Face {
         // A blink now and then, of a face that nobody does anything with.
         if hurries { return isResting ? 1 / 30 : 1 / 60 }
         // A voice moves it by a point or two, and it turns by less.
-        if drifts || loud.isMoving { return 1 / 30 }
+        if loud.isMoving { return 1 / 30 }
         return turns ? 1 / 15 : untilNext
     }
 
@@ -311,7 +279,7 @@ struct Face {
     var paceOfEyes: Double { hurries || loud.isMoving ? 1 / 30 : untilNext }
 
     private var untilNext: Double {
-        let due = [blinkDue, outlineDue, pastimeDue, beatDue, restDue, forgetDue].compactMap(\.self).min()
+        let due = [blinkDue, pastimeDue, beatDue, restDue, forgetDue].compactMap(\.self).min()
         return due.map { max(1 / 30, $0 - now) } ?? .infinity
     }
 
@@ -340,14 +308,10 @@ struct Face {
             showBeat()
         }
         if isDue(&blinkDue) { close(again: Int.random(in: 0..<5, using: &chance) == 0) }
-        if isDue(&outlineDue) {
-            if !isResting, reaction.isEmpty, !isPressed { change(to: Self.drifts, look.springs.drift) }
-            outlineDue = now + look.life.shapeMs / 1000
-        }
         if isDue(&pastimeDue) { passTime() }
         pupils.step(dt); brows.step(dt); lean.step(dt); near.step(dt)
         leftLift.step(dt); rightLift.step(dt); frown.step(dt); open.step(dt); tilt.step(dt)
-        press.step(dt); loud.step(dt); morph.step(dt); blink.step(dt)
+        press.step(dt); loud.step(dt); blink.step(dt)
         goOnBlinking()
         if turns {
             // It gets going and comes to a stop so slowly that neither catches the eye.

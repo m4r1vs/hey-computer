@@ -110,7 +110,7 @@ final class HoldGallery: XCTestCase {
             try XCTUnwrap(NSAppearance(named: isDark ? .darkAqua : .aqua)).performAsCurrentDrawingAppearance {
                 var faces: [NSImage] = []
                 for mood in [Mood.calm, .thinking, .asking] {
-                    var face = Face(seed: 11, idle: .seated)
+                    var face = Face(seed: 11)
                     (face.size, face.mood) = (27, mood)
                     for _ in 0..<60 { face.advance(1 / 30) }
                     faces.append(MenuBarItem.picture(FacePicture(face, size: 27).eyes, needsUser: mood == .asking))

@@ -48,7 +48,7 @@ struct FacePicture {
         let shape = trunk.rotated(by: pushed).scaledBy(x: 1 - pressing.flat * press, y: 1 + pressing.wide * press)
             .rotated(by: spin - pushed)
         let dent = pressing.dent * press * min(1, hypot(face.pressPoint.x, face.pressPoint.y) * 2)
-        let radii = face.radii, count = radii.count
+        let radii = Look.face.outlines["cookie9"]!, count = radii.count
         let points = radii.enumerated().map { index, radius in
             let angle = Double(index) * 2 * .pi / Double(count), off = angle - (pushed - spin)
             let far = dent == 0 ? radius : radius - dent * bell(atan2(sin(off), cos(off)), pressing.dentWidth)

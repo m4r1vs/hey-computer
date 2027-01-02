@@ -10,7 +10,6 @@ final class PictureClock: NSObject {
     private let advance: (Double) -> Void
     private var frames: CADisplayLink?
     private var wake: Timer?
-    private var occlusion: (any NSObjectProtocol)?
     private var last: Double?
     /// A test says itself how much time has passed.
     static var isStopped = false
@@ -20,11 +19,11 @@ final class PictureClock: NSObject {
     }
 
     func follow(_ window: NSWindow?) {
-        occlusion.map(NotificationCenter.default.removeObserver)
-        occlusion = window.map {
+        NotificationCenter.default.removeObserver(self)
+        if let window {
             NotificationCenter.default.addObserver(
-                forName: NSWindow.didChangeOcclusionStateNotification, object: $0, queue: .main
-            ) { [weak self] _ in MainActor.assumeIsolated { self?.schedule() } }
+                self, selector: #selector(schedule), name: NSWindow.didChangeOcclusionStateNotification, object: window
+            )
         }
         stop()
         schedule()
@@ -37,7 +36,7 @@ final class PictureClock: NSObject {
     }
 
     /// To be called after everything that changes the pace.
-    func schedule() {
+    @objc func schedule() {
         guard let view, view.window?.occlusionState.contains(.visible) == true, !Self.isStopped else { return stop() }
         let pace = pace()
         if last == nil { last = CACurrentMediaTime() }

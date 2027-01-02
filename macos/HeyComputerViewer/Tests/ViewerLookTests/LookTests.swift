@@ -7,7 +7,7 @@ final class LookTests: XCTestCase {
     func testTheSharedFilesAreRead() {
         XCTAssertEqual(Look.face.outlines["cookie9"]?.count, 240)
         XCTAssertEqual(Look.turn.needsYou.dark.mark, .init(red: 0xd5 / 255, green: 0xcb / 255, blue: 1))
-        XCTAssertFalse(FacePicture(Face(seed: 1, idle: .alive), size: 50).eyes.isEmpty)
+        XCTAssertFalse(FacePicture(Face(seed: 1), size: 50).eyes.isEmpty)
     }
 
     /// Whatever happens and whenever: the face is never in another place from one picture to the next, and never
@@ -86,17 +86,33 @@ final class LookTests: XCTestCase {
         }
     }
 
-    /// At rest there are only the few pictures of the drifting wave, and without motion none.
-    func testItCostsNothingAtRest() {
+    /// With the keyboard it lives on at rest. Without it there is no picture, and none for a pointer either that
+    /// was there before, but it moves while Computer works or listens.
+    func testItHoldsStillAtRestWithoutTheKeyboard() {
         var bar = WaveBar(seed: 3)
         bar.show(.rest)
-        bar.advance(Look.face.life.restAfterMs / 1000 + 20)
-        var wait = 0.0
-        for _ in 0..<600 {
-            wait += bar.pace > 0.05 ? 0.1 : 0
-            bar.advance(0.1)
+        bar.advance(60)
+        XCTAssertLessThanOrEqual(bar.pace, 0.1)
+        bar.point(at: CGPoint(x: 300, y: 20))
+        bar.hasKeyboard = false
+        bar.advance(5)
+        XCTAssertEqual(bar.pace, .infinity)
+        for state in [WaveBar.State.thinking, .answering, .listening] {
+            bar.show(state)
+            bar.advance(5)
+            XCTAssertLessThan(bar.pace, 0.02, "\(state)")
         }
-        XCTAssertGreaterThan(wait, 35, "of 60 seconds")
+        for state in [WaveBar.State.answer, .question, .stopped, .typing, .rest] {
+            bar.show(.thinking)
+            bar.advance(2)
+            bar.show(state)
+            XCTAssertEqual(bar.pace, 0, "\(state) begins with the way out of the wave")
+            bar.advance(10)
+            XCTAssertEqual(bar.pace, .infinity, "\(state)")
+            XCTAssertEqual(bar.place.nearness, 1, "\(state)")
+        }
+        bar.hasKeyboard = true
+        XCTAssertLessThanOrEqual(bar.pace, 0.1)
         bar.isStill = true
         XCTAssertEqual(bar.pace, .infinity)
     }

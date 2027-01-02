@@ -80,6 +80,10 @@ public struct WaveBar {
     /// What the face looks at while somebody types: the caret.
     var caret: CGPoint? { didSet { if caret != oldValue, state == .typing, phase == .seat { face.gaze = caret.map { .at($0) } } } }
 
+    /// Its window has it. Without the keyboard the wave and the face move while Computer works or listens, and hold
+    /// still at rest.
+    var hasKeyboard = true { didSet { live() } }
+
     var isStill: Bool {
         get { flow.isStill }
         set {
@@ -99,7 +103,7 @@ public struct WaveBar {
     }
 
     init(seed: UInt64) {
-        face = Face(seed: seed, idle: .nothing)
+        face = Face(seed: seed, isAlive: false)
         face.size = Self.face.size
     }
 
@@ -113,6 +117,7 @@ public struct WaveBar {
         flood.go(to: state == .listening ? 1 : 0, ms: state == .listening ? turn.voice.floodMs : turn.voice.ebbMs, isStill: isStill)
         columns.damping = state == .stopped ? turn.vessel.stopped : turn.vessel.damping
         if state != .listening { loudness = 0 }
+        live()
         // A short answer is over before the face is on its seat.
         if before == .thinking { cheers = state == .answering || state == .answer }
         if phase == .seat || phase == .carried { express() }
@@ -204,10 +209,15 @@ public struct WaveBar {
         }
     }
 
+    /// Whether it blinks and looks around. Nobody sees that under the surface.
+    private mutating func live() {
+        face.isAlive = phase != .under && (hasKeyboard || [.thinking, .answering, .listening].contains(state))
+    }
+
     private mutating func enter(_ phase: Phase) {
         self.phase = phase
         (began, flight, isClear, isWet) = (flow.now, nil, false, false)
-        face.idle = phase == .under ? .nothing : .seated
+        live()
         switch phase {
         case .seat:
             line.go(to: wantedLine, isStill: isStill)
@@ -383,7 +393,10 @@ public struct WaveBar {
         if isStill { return wait }
         if isJumping { return 0 }
         // Nobody sees what the face does under the surface.
-        return min(wait, isLively ? 1 / 60 : 1 / 10, phase == .under ? .infinity : face.pace)
+        let next = min(wait, phase == .under ? .infinity : face.pace)
+        // What has begun goes on to its end.
+        if !hasKeyboard, !isLively, next == .infinity { return .infinity }
+        return min(next, isLively ? 1 / 60 : 1 / 10)
     }
 
     mutating func advance(_ seconds: Double) {

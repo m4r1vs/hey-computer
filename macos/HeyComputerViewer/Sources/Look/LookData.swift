@@ -37,7 +37,7 @@ struct FaceLook: Decodable, Sendable {
     /// For so long it looks like that, and then goes on to the next one.
     struct Beat: Decodable, Sendable { let mood: Mood; let ms: Double; let look: CGPoint }
     struct Reactions: Decodable, Sendable { let nod, surprise, offence: [Beat] }
-    struct Springs: Decodable, Sendable { let pupils, brows, lean, mood, quick, near, drift: SpringLook }
+    struct Springs: Decodable, Sendable { let pupils, brows, lean, mood, quick, near: SpringLook }
 
     struct Life: Decodable, Sendable {
         let blinkEveryMs: [Double]
@@ -46,7 +46,7 @@ struct FaceLook: Decodable, Sendable {
         let glances: [CGPoint]
         let ponderMs: [Double]
         let ponders: [CGPoint]
-        let restAfterMs, turnMs, shapeMs, answerMs, puzzledMs: Double
+        let restAfterMs, turnMs, answerMs, puzzledMs: Double
     }
 
     /// Into the wave and out of it.

@@ -31,7 +31,11 @@ public final class ComposerStage {
 
     public init() {}
 
-    public func show(_ state: WaveBar.State) { change { $0.show(state) } }
+    public func show(_ state: WaveBar.State) {
+        // Without motion no time passes, and it has another look all the same.
+        waveDrawn = -1
+        change { $0.show(state) }
+    }
 
     /// A step of the work.
     public func step() { change { $0.step() } }
@@ -115,6 +119,7 @@ public final class ComposerStage {
     private var clock: PictureClock?
 
     fileprivate func attach(_ wave: WaveView) {
+        clock?.follow(nil)
         self.wave = wave
         let clock = PictureClock(view: wave) { [weak self] in
             guard let self else { return .infinity }
@@ -123,7 +128,13 @@ public final class ComposerStage {
         self.clock = clock
         clock.follow(wave.window)
         bar.size = wave.bounds.size
-        draw()
+        change { $0.hasKeyboard = wave.window?.isKeyWindow == true }
+    }
+
+    fileprivate func detach(_ wave: WaveView) {
+        guard self.wave === wave else { return }
+        clock?.follow(nil)
+        clock = nil
     }
 
     fileprivate func attach(_ face: SeatView) {
@@ -160,7 +171,7 @@ public final class ComposerStage {
         }
         way.show(drop)
         wave?.clip(to: way.body)
-        let isDue = waveDrawn < 0 || time - waveDrawn > (bar.isLively ? 0.012 : 0.09) || bar.isStill
+        let isDue = waveDrawn < 0 || time - waveDrawn > (bar.isLively ? 0.012 : 0.09)
         if isDue, let wave, wave.window != nil {
             waveDrawn = time
             wave.show(bar.ribbon)
@@ -320,7 +331,10 @@ public struct ComposerWave: NSViewRepresentable {
     public func updateNSView(_ view: WaveView, context: Context) {
         view.isDark = context.environment.colorScheme == .dark
         let isStill = context.environment.accessibilityReduceMotion
-        if stage.bar.isStill != isStill { stage.change { $0.isStill = isStill } }
+        if stage.bar.isStill != isStill {
+            stage.change { $0.isStill = isStill }
+            stage.redraw()
+        }
     }
 
     public func sizeThatFits(_ proposal: ProposedViewSize, nsView _: WaveView, context _: Context) -> CGSize? {
@@ -366,7 +380,17 @@ public final class WaveView: NSView {
 
     override public func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil { stage.attach(self) }
+        let center = NotificationCenter.default
+        center.removeObserver(self)
+        guard let window else { return stage.detach(self) }
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            center.addObserver(self, selector: #selector(keyboardMoved(_:)), name: name, object: window)
+        }
+        stage.attach(self)
+    }
+
+    @objc private func keyboardMoved(_ notification: Notification) {
+        stage.change { $0.hasKeyboard = notification.name == NSWindow.didBecomeKeyNotification }
     }
 
     func clip(to body: Drop.Body?) {
@@ -432,7 +456,7 @@ public struct ComposerFace: NSViewRepresentable {
 }
 
 public final class SeatView: NSView {
-    let bead = Bead(size: WaveBar.face.size, hasBody: true)
+    let bead = Bead(size: WaveBar.face.size)
     private let stage: ComposerStage
     private var tracking: (area: NSTrackingArea, view: NSView)?
 
@@ -457,8 +481,8 @@ public final class SeatView: NSView {
         tracking.map { $0.view.removeTrackingArea($0.area) }
         tracking = nil
         guard let view = window?.contentView else { return }
-        // It looks at the pointer wherever that is in the window.
-        let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
+        // It looks at the pointer wherever that is in the window, while that has the keyboard.
+        let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
         view.addTrackingArea(area)
         tracking = (area, view)
         stage.attach(self)
