@@ -565,9 +565,16 @@ impl Flow {
         self.here.get() || listening.as_ref().is_some_and(|it| it.here)
     }
 
-    fn hold_here(&self) {
+    fn hold_here(self: &Rc<Self>) {
         self.here.set(true);
         feed::press("hold");
+        // It may be refused, and then no hold begins
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(Duration::from_secs(1), move || {
+            if let Some(flow) = weak.upgrade() {
+                flow.here.set(false);
+            }
+        });
     }
 
     fn goes(&self) -> Destination {
@@ -944,9 +951,7 @@ impl Flow {
             // The keyboard repeats a key that is held
             gdk::Key::space if self.is_held_here() => {}
             gdk::Key::space
-                if self.field.text.has_focus()
-                    && self.field.typed().is_empty()
-                    && self.field.button.job() == Some(Job::Dictate) =>
+                if self.field.text.has_focus() && self.field.button.job() == Some(Job::Dictate) =>
             {
                 self.hold_here();
             }
@@ -1267,8 +1272,10 @@ impl Flow {
                 flow.give_back(&text, "a question came before the message");
                 return;
             }
+            let typed = flow.field.typed();
             flow.subject.borrow_mut().interrupt = true;
             flow.ask(text, InputSource::Typed, None, true);
+            flow.put(&typed);
         };
         self.with_transport(move |transport| {
             stream::send_cancel_thread_with_transport(transport, turn, told);
