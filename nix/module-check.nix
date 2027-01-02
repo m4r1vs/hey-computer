@@ -247,6 +247,8 @@
     };
   };
 
+  withoutSounds = evaluate {speak.sounds = false;};
+
   withSupertonic = evaluate {
     speak = {
       enable = true;
@@ -670,6 +672,8 @@
   "the default viewer passes the turn id placeholder";
   assert lib.assertMsg ((settingsOf withMemory).present.speak.voice_only == true)
   "speak defaults to voice_only = true";
+  assert lib.assertMsg (!(settingsOf withoutSounds).present.speak.sounds)
+  "the sounds of the overlay can be switched off without spoken answers";
   assert lib.assertMsg (lib.length (settingsOf full).instructions.skills == 14)
   "fourteen skills with a vault, openhue, and messengerBridge: hyprland-desktop, recall, tmux, schedule, day-plan, defuddle, four from obsidian-skills, openhue, messenger, projects, and coding";
   assert lib.assertMsg (lib.any (lib.hasSuffix "/skills/projects") (settingsOf full).instructions.skills)
