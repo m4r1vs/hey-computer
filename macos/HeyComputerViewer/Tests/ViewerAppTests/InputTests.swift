@@ -200,6 +200,25 @@ final class InputTests: XCTestCase {
         return panel
     }
 
+    /// The face stands in front of the answer, and takes the mouse from nothing but what it covers.
+    func testWhatIsBesideTheFaceCanBeClicked() async throws {
+        let scene = PromptScene()
+        let panel = try await showPrompt(scene)
+        await state.selectTurn(3)
+        scene.open(isQuick: true)
+        scene.stage.advance(3)
+        try await Task.sleep(for: .milliseconds(700))
+        let view = state.conversation.view, content = try XCTUnwrap(panel.contentView)
+        let seat = try XCTUnwrap(find(SeatView.self)), face = middle(of: seat)
+        view.scroll(to: .y(260))
+        XCTAssertTrue(content.hitTest(face) === seat)
+        for x in [60.0, 300, 600] {
+            let place = CGPoint(x: face.x + x, y: face.y)
+            XCTAssertTrue(seat.convert(seat.bounds, to: nil).contains(place))
+            XCTAssertEqual(content.hitTest(place)?.isDescendant(of: view), true, "\(x)")
+        }
+    }
+
     /// Wrong: the glass has no room for the field when it is a drop, and a scale of 0 ends the app once the field
     /// is to be drawn again, as it is when its words were just sent.
     func testTheFieldIsEmptiedWhileThePromptLeaves() async throws {
