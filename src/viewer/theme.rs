@@ -76,6 +76,18 @@ pub struct DesktopTheme {
     light: Roles,
     #[serde(default)]
     dark: Roles,
+    /// What the window of an app has instead of a panel of the shell.
+    #[serde(default)]
+    window: WindowTheme,
+}
+
+/// The background of the terminal, and the surfaces that fit on it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+struct WindowTheme {
+    #[serde(default)]
+    light: Roles,
+    #[serde(default)]
+    dark: Roles,
 }
 
 impl DesktopTheme {
@@ -83,7 +95,12 @@ impl DesktopTheme {
     /// into the style sheet.
     pub fn parse(raw: &str) -> Option<Self> {
         let mut theme: Self = serde_json::from_str(raw).ok()?;
-        for roles in [&mut theme.light, &mut theme.dark] {
+        for roles in [
+            &mut theme.light,
+            &mut theme.dark,
+            &mut theme.window.light,
+            &mut theme.window.dark,
+        ] {
             roles.retain(|role, color| {
                 role.chars().all(|c| c.is_ascii_lowercase() || c == '-')
                     && color.strip_prefix('#').is_some_and(|hex| {
@@ -117,6 +134,20 @@ pub fn app_roles(
         .collect();
     if let Some(desktop) = desktop {
         let own = if dark { &desktop.dark } else { &desktop.light };
+        roles.extend(own.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    roles
+}
+
+/// The colors of the window: those of the app on the background of the terminal.
+pub fn window_roles(
+    desktop: Option<&DesktopTheme>,
+    palette: Option<&WallpaperPalette>,
+    dark: bool,
+) -> Roles {
+    let mut roles = app_roles(desktop, palette, dark);
+    if let Some(DesktopTheme { window, .. }) = desktop {
+        let own = if dark { &window.dark } else { &window.light };
         roles.extend(own.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
     roles
@@ -996,6 +1027,27 @@ mod tests {
             assert!(!css.contains(&format!("--md-primary: {primary};")));
             assert!(!css.contains("red; }"), "only colors come in");
         }
+    }
+
+    #[test]
+    fn the_window_has_the_background_of_the_terminal_and_a_panel_has_not() {
+        let plain = DesktopTheme::parse(DESKTOP).unwrap();
+        let with = DESKTOP.trim_end().trim_end_matches('}');
+        let desktop = DesktopTheme::parse(&format!(
+            r##"{with}}}, "window": {{"dark": {{"surface": "#000001", "x": "red"}}}}}}"##
+        ))
+        .unwrap();
+        let surface = |roles: Roles| roles["surface"].clone();
+        assert_eq!(surface(app_roles(Some(&desktop), None, true)), "#101010");
+        let roles = window_roles(Some(&desktop), None, true);
+        assert_eq!(roles["primary"], "#aabbcc");
+        assert!(!roles.contains_key("x"), "only colors come in");
+        assert_eq!(surface(roles), "#000001");
+        assert_eq!(
+            surface(window_roles(Some(&desktop), None, false)),
+            "#f0f0f0"
+        );
+        assert_eq!(surface(window_roles(Some(&plain), None, true)), "#101010");
     }
 
     #[test]

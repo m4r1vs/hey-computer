@@ -100,7 +100,7 @@ use self::stream::{
     CardPictures, CardPress, StartedTurn, StreamUiEvent, normalize_ask_profile, spawn_ask_stream,
     spawn_attach_stream,
 };
-use self::theme::{DesktopTheme, app_roles, build_css, role, switcher_colors};
+use self::theme::{DesktopTheme, build_css, role, switcher_colors, window_roles};
 use self::views::{
     ClampBin, LiveTurnView, ViewCallbacks, ViewRenderEnv, ViewRenderResult,
     live_turn_to_viewer_turn, put_turn, render_live_turn, render_thread_view,
@@ -1533,7 +1533,7 @@ impl ViewerController {
     fn apply_theme_css(&self) {
         let dark = self.ui.borrow().dark_mode;
         let pal = self.current_palette.borrow();
-        let roles = app_roles(self.desktop_theme.borrow().as_ref(), pal.as_ref(), dark);
+        let roles = window_roles(self.desktop_theme.borrow().as_ref(), pal.as_ref(), dark);
         self.css_provider
             .load_from_string(&build_css(&roles, pal.as_ref(), dark));
         self.switcher.set_colors(switcher_colors(&roles));
