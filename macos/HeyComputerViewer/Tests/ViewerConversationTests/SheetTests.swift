@@ -33,10 +33,11 @@ final class SheetStackTests: XCTestCase {
         XCTAssertEqual(stack.height, 654)
     }
 
+    /// And at the end of all there is so much below the last words that the face does not cover them.
     func testACardHasItsOwnRoomAtTheEdges() {
-        XCTAssertEqual(stack([item(.card, 300)]).sheets, [.init(blocks: 0..<1, isPrompt: false, top: 0, height: 300)])
-        XCTAssertEqual(stack([item(.card, 300), item(.line, 24)]).height, 338)
-        XCTAssertEqual(stack([item(.line, 24)]).height, 44, "a line alone has a slim sheet")
+        XCTAssertEqual(stack([item(.card, 300)]).sheets, [.init(blocks: 0..<1, isPrompt: false, top: 0, height: 314)])
+        XCTAssertEqual(stack([item(.card, 300), item(.line, 24)]).height, 360)
+        XCTAssertEqual(stack([item(.line, 24)]).height, 70, "a line alone has a slim sheet")
         XCTAssertEqual(stack([item(.text, 0)]).height, 0)
     }
 

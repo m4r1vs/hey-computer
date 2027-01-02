@@ -136,8 +136,6 @@ public final class ConversationView: NSView {
     /// How high all of it is, with the insets.
     public var onContentHeight: ((CGFloat) -> Void)?
     public private(set) var contentHeight: CGFloat = 0
-    /// How far below the upper edge one begins to see the sheet of the newest answer or question, if there is one.
-    public var onAnswerTop: ((CGFloat?) -> Void)?
     /// What answers and questions lie on, if there is no page below them. To be set before there is
     /// content: a card is wider with it, and has no glass of its own.
     public var sheet: ((SheetSurface) -> AnyView)? {
@@ -601,9 +599,6 @@ public final class ConversationView: NSView {
         let end = keptFrame?.maxY ?? 0
         let fade = max(Self.fade, end + 2), gone = max(0, end - 30)
         let faded = fade * min(1, kept.map { (visible.minY - tops[$0]) / SheetStack.gap } ?? visible.minY / fade)
-        // Where it begins to fade in and no lower, or the eyes would be among the words.
-        let seenFrom = gone * faded / fade
-        onAnswerTop?(sheets[(sheets.lastIndex(where: \.isPrompt).map { $0 + 1 } ?? 0)...].first.map { max(seenFrom, $0.top - visible.minY) })
         let lower = lowerY
         // What was asked and a question of Computer have their glass themselves.
         var frames: [(NSRect, isPrompt: Bool, isOwn: Bool)] = []

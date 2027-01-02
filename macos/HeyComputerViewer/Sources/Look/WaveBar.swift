@@ -50,10 +50,6 @@ public struct WaveBar {
     private var flow = Flow()
     private var columns = Columns()
 
-    /// The edge that the face looks over, above the composer: of a sheet that stands on it.
-    private var line = Sprung(0, SpringLook(damping: 0.86, stiffness: 240), 0.05)
-    /// Where the edge is now. In a jump the face keeps to the one that it knew when it left.
-    private(set) var wantedLine = 0.0
     private var phase = Phase.under, began = 0.0
     private var flight: (from: Double, to: Double, speed: Double, seconds: Double)?
     /// All of it has been above the edge, it has been in the surface, and there is something to nod about.
@@ -83,7 +79,6 @@ public struct WaveBar {
                 columns.calm()
                 ring = nil
                 for spring in [\WaveBar.caught, \.give.left, \.give.right, \.hop, \.squash] { self[keyPath: spring].jump(to: 0) }
-                line.jump(to: line.target)
             }
             if phase == .seat { express() }
             settle()
@@ -116,15 +111,6 @@ public struct WaveBar {
         flow.jump()
         columns.lift(flow.ribbon(size).crest * Columns.width / size.width, width: turn.step.width, height: turn.step.height)
         if phase == .seat { hop.kick(-look.hop) }
-    }
-
-    /// The edge that the face looks over is so far above the composer. `glides` if it gets there by itself and not
-    /// under the hand of the reader.
-    mutating func setLine(_ above: Double, glides: Bool) {
-        wantedLine = above
-        if phase == .seat, glides { line.go(to: above, isStill: isStill) } else if phase != .dive, phase != .rise { line.jump(to: above) }
-        if [.question, .answering, .answer].contains(state), phase == .seat, later != nil || state == .question { face.gaze = .at(read) }
-        settle()
     }
 
     mutating func point(at place: CGPoint?) { if phase == .seat { face.point(at: place) } }
@@ -165,8 +151,8 @@ public struct WaveBar {
 
     private var dives: Bool { state == .thinking && !isStill }
 
-    /// About where an answer or a question is: on the sheet below the face, or on the page above it.
-    private var read: CGPoint { CGPoint(x: 300, y: wantedLine > 0 ? 70 - wantedLine : -104) }
+    /// About where an answer or a question is, above the composer.
+    private static let read = CGPoint(x: 300, y: -104)
 
     private mutating func express() {
         let life = Look.face.life
@@ -175,9 +161,9 @@ public struct WaveBar {
         case .typing: (face.mood, face.gaze) = (.reading, caret.map { .at($0) })
         // Only without motion it is seen while it works.
         case .thinking: if isStill { (face.mood, face.gaze) = (.thinking, nil) }
-        case .question: (face.mood, face.gaze) = (.asking, .at(read))
+        case .question: (face.mood, face.gaze) = (.asking, .at(Self.read))
         case .answering, .answer:
-            (face.mood, face.gaze) = (.calm, .at(read))
+            (face.mood, face.gaze) = (.calm, .at(Self.read))
             later = (flow.now + life.answerMs / 1000, .lookUp)
         case .stopped:
             (face.mood, face.gaze) = (.puzzled, nil)
@@ -197,18 +183,15 @@ public struct WaveBar {
         live()
         switch phase {
         case .seat:
-            line.go(to: wantedLine, isStill: isStill)
             express()
             if cheers { face.nod() }
             cheers = false
         case .dive:
-            line.jump(to: line.value)
             (face.mood, face.gaze) = (.braced, .toward(CGPoint(x: 0.6, y: 0.5)))
             caught.kind = Look.face.springs.mood.spring
             caught.go(to: turn.splash.catch.height, isStill: isStill)
             later = (flow.now + 0.3 / Motion.speed, .enjoy)
         case .under:
-            line.jump(to: wantedLine)
             caught.go(to: 0, isStill: isStill)
         case .rise:
             (face.mood, face.gaze) = (.surprised, .toward(CGPoint(x: -0.5, y: -0.6)))
@@ -218,8 +201,7 @@ public struct WaveBar {
         }
     }
 
-    private var edge: Double { -line.value }
-    private var seatY: Double { edge - Self.seat * Self.face.size }
+    private static let seatY = -seat * face.size
     /// Where it goes into the wave and comes out of it.
     private var entry: Double { Self.face.seat + look.beside * Self.face.size }
     private var deep: Double { max(0, ribbon.surface(entry)) + look.deep * Self.face.size }
@@ -231,7 +213,7 @@ public struct WaveBar {
             hop.jump(to: 0)
             enter(.seat)
         }
-        let seat = Place(x: Self.face.seat, y: seatY + hop.value, wide: 1 - 0.5 * squash.value, high: 1 + squash.value)
+        let seat = Place(x: Self.face.seat, y: Self.seatY + hop.value, wide: 1 - 0.5 * squash.value, high: 1 + squash.value)
         let t = (flow.now - began) * Motion.speed
         switch phase {
         case .seat:
@@ -247,7 +229,7 @@ public struct WaveBar {
         // What goes down behind the glass gets smaller until nothing is left: nothing is ever cut off.
         if phase == .under { place.nearness = 0 } else if place.nearness > 0 {
             let size = Self.face.size
-            var (from, to) = Self.depth.edge, top = edge
+            var (from, to) = Self.depth.edge, top = 0.0
             // The surface is where it was when the face left: it must be gone when it gets to the end of its way.
             if let flight, isClear == (phase == .dive) {
                 (from, to) = Self.depth.surface
@@ -268,14 +250,14 @@ public struct WaveBar {
             return
         }
         if flight == nil {
-            let from = seatY + Self.crouch, to = deep, speed = -(2 * look.gravity * look.clear).squareRoot()
+            let from = Self.seatY + Self.crouch, to = deep, speed = -(2 * look.gravity * look.clear).squareRoot()
             flight = (from, to, speed, (-speed + (speed * speed + 2 * look.gravity * max(0, to - from)).squareRoot()) / look.gravity)
         }
         let (part, speed) = fly(t - crouch, from: Self.face.seat, to: entry)
         place.angle = look.turn * smoothstep(0.05, 1, part)
         stretch(by: speed, from: 200)
         // It comes up from behind the edge and goes down into the wave. The change is made while all of it is above.
-        isClear = isClear || place.y + size * Self.above < edge
+        isClear = isClear || place.y + size * Self.above < 0
         if !isWet, place.y + size * Self.wet.in >= ribbon.surface(place.x) {
             isWet = true
             caught.kind = Look.face.springs.quick.spring
@@ -295,7 +277,7 @@ public struct WaveBar {
             return
         }
         if flight == nil {
-            let from = deep, to = seatY, top = min(to, from) - look.clear
+            let from = deep, to = Self.seatY, top = min(to, from) - look.clear
             let speed = -(2 * look.gravity * (from - top)).squareRoot()
             flight = (from, to, speed, (-speed + max(0, speed * speed - 2 * look.gravity * (from - to)).squareRoot()) / look.gravity)
             isWet = false
@@ -308,9 +290,9 @@ public struct WaveBar {
             isWet = true
             splash(place.x, turn.splash.out, Self.rings.out)
         }
-        isClear = isClear || place.y + size * Self.above < edge
+        isClear = isClear || place.y + size * Self.above < 0
         guard part >= 1 else { return }
-        hop.setOff(from: place.y - seatY, speed: max(-400, min(400, speed * 0.45)))
+        hop.setOff(from: place.y - Self.seatY, speed: max(-400, min(400, speed * 0.45)))
         squash.kick(-2.4)
         enter(.seat)
     }
@@ -352,7 +334,7 @@ public struct WaveBar {
     // MARK: Time
 
     private var isJumping: Bool {
-        phase == .dive || phase == .rise || hop.isMoving || squash.isMoving || line.isMoving
+        phase == .dive || phase == .rise || hop.isMoving || squash.isMoving
     }
 
     /// Whether the wave needs more than the few pictures of its drifting.
@@ -394,7 +376,7 @@ public struct WaveBar {
             }
         }
         let fast = dt * Motion.speed
-        line.step(fast); hop.step(fast); squash.step(fast); caught.step(fast); face.step(dt)
+        hop.step(fast); squash.step(fast); caught.step(fast); face.step(dt)
         if let at = ring?.at, now - at > 1.4 { ring = nil }
         if !isStill {
             columns.step(dt)

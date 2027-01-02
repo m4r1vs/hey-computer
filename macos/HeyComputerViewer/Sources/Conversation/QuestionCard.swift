@@ -107,6 +107,7 @@ public struct QuestionCard: View {
         }
         .foregroundStyle(glass == nil && !isInGlass ? AnyShapeStyle(violet.paperInk) : AnyShapeStyle(.primary))
         .padding(20)
+        .padding(.bottom, glass == nil ? 0 : SheetStack.endRoom - 20)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 

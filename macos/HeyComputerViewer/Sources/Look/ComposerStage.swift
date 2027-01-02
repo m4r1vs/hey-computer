@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// The wave in a composer and the face that looks over its edge, which are two views with one clock: the face is
-/// behind everything that lies above the composer, and the wave just behind its glass.
+/// behind the composer and in front of what is above it, and the wave just behind the glass.
 ///
 /// They move by their layers alone. A frame drawn by SwiftUI makes the window measure all of its content again,
 /// which for something that never stops costs more than the wave itself.
@@ -18,11 +18,6 @@ public final class ComposerStage {
 
     /// Where the glass is on its way between the menu bar and the composer.
     public let way = Way()
-
-    /// How far the sheet on which the face sits begins below the upper edge of the page, and how far the composer
-    /// does. Without a page the face sits on the composer.
-    public var sheetTop: CGFloat? { didSet { if sheetTop != oldValue { moveLine() } } }
-    public var pageHeight: CGFloat? { didSet { if pageHeight != oldValue { moveLine() } } }
 
     fileprivate let walls = Walls()
 
@@ -41,13 +36,6 @@ public final class ComposerStage {
     public func look(atCaret place: CGPoint?) {
         let place = place.flatMap { place in face.map { $0.place(ofWindow: place) } }
         change { $0.caret = place }
-    }
-
-    private func moveLine() {
-        // While older answers are read, the newest can be below the page.
-        let line = pageHeight.flatMap { height in sheetTop.map { max(0, height - $0) } } ?? 0
-        // By less than this it is the reader who scrolls, or an answer that grows by a line.
-        change { $0.setLine(line, glides: abs(line - $0.wantedLine) > 30) }
     }
 
     /// `what` must not ask for `bar`, or Swift ends the app.
@@ -416,8 +404,7 @@ public final class WaveView: NSView {
 
 // MARK: - Face
 
-/// The face of a composer. It goes behind all that stands on the composer, has the same lower edge as that, and
-/// has `WaveBar.room` more above it.
+/// The face of a composer. It goes right behind that, has the same lower edge, and `WaveBar.room` more above it.
 public struct ComposerFace: NSViewRepresentable {
     let stage: ComposerStage
     let accent: Color

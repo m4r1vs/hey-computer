@@ -44,7 +44,6 @@ struct PromptView: View {
                 // Not the drop, nor what is on its way back.
                 .allowsHitTesting(scene.isOpen)
         }
-        .onAppear { appState.conversation.view.onAnswerTop = { [stage] in stage.sheetTop = $0 } }
         .onChange(of: colorScheme) { _, scheme in
             appState.themeManager.syncSystemColorScheme(scheme)
         }
@@ -67,6 +66,7 @@ struct PromptView: View {
                 // The answer takes the place of the composer and pushes it down.
                 FloatingComposerView(appState: appState, stage: stage, heard: heard) { composerHeight = $0 }
                     .background(Paper(way: stage.way, color: FlexokiPalette.paperBackground(isDark: isDark).opacity(0.35)))
+                    .background { ComposerFace(stage, accent: appState.themeManager.accent, isOnPaper: false).padding(.top, -WaveBar.room) }
                     // What changes inside moves along with it.
                     .geometryGroup()
                     .padding(.top, showsAnswer ? page + Self.gap : 0)
@@ -77,9 +77,6 @@ struct PromptView: View {
                             .allowsHitTesting(showsAnswer)
                             .accessibilityHidden(!showsAnswer)
                     }
-                    // Behind the answer as well, over whose edge it looks.
-                    .background { ComposerFace(stage, accent: appState.themeManager.accent, isOnPaper: false).padding(.top, -WaveBar.room) }
-                    .onChange(of: showsAnswer ? page + Self.gap : nil, initial: true) { stage.pageHeight = $1 }
                     .padding(.top, top)
                     .animation(reduceMotion ? nil : .spring(duration: 0.45, bounce: 0.12).speed(Motion.speed), value: showsAnswer)
                     .animation(reduceMotion ? nil : .smooth(duration: 0.3).speed(Motion.speed), value: page)
