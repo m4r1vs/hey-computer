@@ -9532,6 +9532,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "taken_in": {
+            "description": "The running turn took it in: it is part of the conversation, below that turn.",
+            "type": "boolean"
+          },
           "turn_id": {
             "format": "int64",
             "minimum": 0,

@@ -469,7 +469,7 @@ private final class InterleavedRun {
             note("follow-up taken in")
             turns[follow].status = "completed"
             turns[follow].takenBy = by
-            send(to: by) { _ in .unqueued(turnId: id) }
+            send(to: by) { _ in .unqueued(turnId: id, isTakenIn: true) }
             for (stream, listener) in listeners.sorted(by: { $0.key < $1.key }) where listener.turn == id {
                 takenIn(stream, id: id, by: by)
             }

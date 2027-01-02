@@ -76,6 +76,14 @@ final class ConversationListTests: XCTestCase {
         XCTAssertEqual(queued, [5, 6, 7])
         apply(.unqueued(turnId: 6), stream: 1)
         XCTAssertEqual(queued, [5, 7])
+        // The answer took one in, which stays below it.
+        apply(.queued(conversationId: 1, message: InboxMessage(text: "also", turnId: 8)), stream: 1)
+        apply(.unqueued(turnId: 8, isTakenIn: true), stream: 1)
+        XCTAssertEqual(queued, [5, 7])
+        guard case .turn(let message)? = state.items.last else { return XCTFail("no message") }
+        XCTAssertEqual([message.turn.turnId], [8])
+        XCTAssertEqual([message.turn.prompt, message.turn.status], ["also", "completed"])
+        XCTAssertEqual(state.liveTurn?.turn.turnId, 1)
         // It is the next turn now, and has what is left.
         apply(.done(StreamDone(turnId: 1, conversationId: 1)), stream: 1)
         apply(.snapshot(StreamSnapshot(turnId: 5, conversationId: 1, status: "running", prompt: "again", queuedMessages: [InboxMessage(text: "last", turnId: 7)])), stream: 2)

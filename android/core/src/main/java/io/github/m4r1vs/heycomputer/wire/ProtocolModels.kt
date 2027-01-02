@@ -714,13 +714,15 @@ sealed interface Reply {
         val message: InboxMessage,
     ) : Reply
 
-    /** The message with [turnId] does not wait any more. */
+    /** The message with [turnId] does not wait any more: the running turn took it in, or somebody took it back. */
     @Serializable
     data class InboxRemoved(
         @SerialName("conversation_id")
         val conversationId: Long,
         @SerialName("turn_id")
         val turnId: Long,
+        @SerialName("taken_in")
+        val takenIn: Boolean = false,
     ) : Reply
 
     @Serializable

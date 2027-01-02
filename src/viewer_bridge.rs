@@ -37,7 +37,7 @@
 //!   none has to attach.
 //! - `stream_inbox_queued` has a `message` that waits behind the running turn,
 //!   with the `turn_id` it gets when it is asked. It is gone with
-//!   `{"type":"stream_inbox_removed","conversationId":57,"turnId":61}`, whoever
+//!   `{"type":"stream_inbox_removed","conversationId":57,"turnId":61,"takenIn":false}`, whoever
 //!   took it back, or when the next turn begins.
 //! - `"spoken": true` is on every event of the stream of an `ask` with
 //!   `"source": "voice"`. The daemon speaks no answer that goes to a stream, so
@@ -1293,6 +1293,7 @@ fn make_stream_event_sink(
             StreamUiEvent::InboxRemoved {
                 conversation_id,
                 turn_id,
+                taken_in,
             } => {
                 emit(
                     "stream_inbox_removed",
@@ -1300,6 +1301,7 @@ fn make_stream_event_sink(
                         "type": "stream_inbox_removed",
                         "conversationId": conversation_id,
                         "turnId": turn_id,
+                        "takenIn": taken_in,
                     }),
                 );
             }
@@ -3022,6 +3024,7 @@ mod tests {
                 Reply::InboxRemoved {
                     conversation_id: 41,
                     turn_id: 42,
+                    taken_in: true,
                 },
                 Reply::QuestionCleared {
                     id: 41,

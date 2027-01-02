@@ -7425,7 +7425,9 @@ async fn a_waiting_follow_up_is_taken_back_alone() {
     h.cancel_turn(first).await;
     for stream in [&mut phone, &mut laptop] {
         match stream.next(Some(Duration::from_secs(10))).await.unwrap() {
-            Reply::InboxRemoved { turn_id, .. } => assert_eq!(turn_id, first),
+            Reply::InboxRemoved {
+                turn_id, taken_in, ..
+            } => assert_eq!((turn_id, taken_in), (first, false)),
             other => panic!("expected InboxRemoved, got {other:?}"),
         }
     }
@@ -14957,6 +14959,13 @@ async fn a_follow_up_that_is_taken_in_says_so_before_any_text() {
             );
         } else {
             let id = started["turnId"].as_u64().unwrap();
+            // Whoever watches the running turn keeps the message.
+            let gone: Vec<_> = of(1)
+                .into_iter()
+                .filter(|e| e["event"] == "stream_inbox_removed")
+                .map(|e| (e["data"]["turnId"].clone(), e["data"]["takenIn"].clone()))
+                .collect();
+            assert_eq!(gone, [(id.into(), true.into())], "{prompt}");
             let own = hey_computer::store::get_turn(&state_dir, id)
                 .unwrap()
                 .unwrap();

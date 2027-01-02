@@ -19,7 +19,8 @@ use crate::viewer::state::{
 };
 use crate::viewer::stream::StreamUiEvent;
 use crate::viewer::views::{
-    LiveTurnView, ViewCallbacks, ViewRenderEnv, live_turn_to_viewer_turn, render_thread_view,
+    LiveTurnView, ViewCallbacks, ViewRenderEnv, live_turn_to_viewer_turn, put_turn,
+    render_thread_view,
 };
 use crate::viewer_core::palette::{WallpaperPalette, load_wallpaper_palette};
 
@@ -285,6 +286,9 @@ impl Answer {
     /// Takes an event of the running turn in.
     pub fn take(&self, event: &StreamUiEvent) {
         if let Some(live) = self.live.borrow_mut().as_mut() {
+            if let Some(message) = live.taken_in(event) {
+                put_turn(&mut self.ui.borrow_mut().thread.turns, message);
+            }
             live.take(event);
         }
         match event {
@@ -305,7 +309,9 @@ impl Answer {
                 self.within.set(Some(*conversation_id));
                 let live = self.live.take().unwrap_or_default();
                 let turn = live.into_done(event, false, false);
-                self.ui.borrow_mut().thread.turns.extend(turn);
+                if let Some(turn) = turn {
+                    put_turn(&mut self.ui.borrow_mut().thread.turns, turn);
+                }
             }
             _ => {}
         }
@@ -317,7 +323,7 @@ impl Answer {
         let mut turn = live_turn_to_viewer_turn(&live, None, false);
         turn.status = "completed".to_string();
         turn.pending_question = None;
-        self.ui.borrow_mut().thread.turns.push(turn);
+        put_turn(&mut self.ui.borrow_mut().thread.turns, turn);
     }
 
     pub fn draw(&self, callbacks: &ViewCallbacks) {

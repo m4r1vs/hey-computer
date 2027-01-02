@@ -18,8 +18,9 @@ public enum ConversationEvent: Equatable, Sendable {
     case question(turnId: UInt64?, conversationId: UInt64?, question: PendingQuestion)
     case questionCleared(turnId: UInt64?, conversationId: UInt64?, answer: String)
     case queued(conversationId: UInt64?, message: InboxMessage)
-    /// The message that was to become this turn does not wait any more, on whichever device it was taken back.
-    case unqueued(turnId: UInt64)
+    /// The message that was to become this turn does not wait any more: the running turn took it in, or it was
+    /// taken back, on whichever device.
+    case unqueued(turnId: UInt64, isTakenIn: Bool = false)
     /// `html` and `segments` are the whole answer so far, `delta` is what is new of its Markdown.
     case chunk(turnId: UInt64?, delta: String, html: String, segments: [AnswerSegment]? = nil)
     /// All widgets of the answer so far: the bridge has gathered them.
@@ -103,7 +104,7 @@ public enum ConversationEvent: Equatable, Sendable {
             self = .queued(conversationId: payload.id("conversationId"), message: message)
         case "stream_inbox_removed":
             guard let turnId = payload.id("turnId") else { return nil }
-            self = .unqueued(turnId: turnId)
+            self = .unqueued(turnId: turnId, isTakenIn: payload.flag("takenIn"))
         case "stream_chunk":
             self = .chunk(
                 turnId: payload.id("turnId"),

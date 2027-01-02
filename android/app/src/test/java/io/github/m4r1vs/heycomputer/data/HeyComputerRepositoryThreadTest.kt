@@ -378,11 +378,14 @@ class HeyComputerRepositoryThreadTest {
             Reply.ThreadSnapshot(5L, 9L, ThreadRunState.RUNNING, "Hi", "", queuedMessages = listOf(message(10L), message(11L))),
             Reply.InboxQueued(5L, message(12L)),
             Reply.InboxRemoved(5L, turnId = 10L),
+            Reply.InboxRemoved(5L, turnId = 11L, takenIn = true),
         )
         val repository = repository()
         withTimeout(10_000) { repository.connected() }
         repository.attachToConversation(5L)
-        assertEquals(listOf(11L, 12L), repository.ended().waiting.map { it.turnId })
+        val turn = repository.ended()
+        assertEquals(listOf(12L), turn.waiting.map { it.turnId })
+        assertEquals(listOf(11L), turn.takenIn.map { it.turnId })
     }
 
     @Test

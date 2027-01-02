@@ -103,7 +103,7 @@ use self::stream::{
 use self::theme::{DesktopTheme, app_roles, build_css, role, switcher_colors};
 use self::views::{
     ClampBin, LiveTurnView, ViewCallbacks, ViewRenderEnv, ViewRenderResult,
-    live_turn_to_viewer_turn, render_live_turn, render_thread_view,
+    live_turn_to_viewer_turn, put_turn, render_live_turn, render_thread_view,
 };
 
 /// No `-` outside the last element: see [`is_valid_app_id`].
@@ -3530,15 +3530,12 @@ impl ViewerController {
             return Vec::new();
         };
         let mut thread = self.state.active_thread.borrow_mut();
-        let known = thread.turns.iter().position(|t| t.turn_id == live.turn_id);
+        let known = thread.turns.iter().find(|t| t.turn_id == live.turn_id);
         let drop_cap = self.ui.borrow().drop_cap_enabled;
-        let mut turn = live_turn_to_viewer_turn(&live, known.map(|at| &thread.turns[at]), drop_cap);
+        let mut turn = live_turn_to_viewer_turn(&live, known, drop_cap);
         turn.status = "cancelled".to_string();
         turn.pending_question = None;
-        match known {
-            Some(at) => thread.turns[at] = turn,
-            None => thread.turns.push(turn),
-        }
+        put_turn(&mut thread.turns, turn);
         self.ui.borrow_mut().thread = thread.clone();
         live.queued_messages
     }
@@ -3683,6 +3680,15 @@ impl ViewerController {
 
     fn handle_stream_event(self: &Rc<Self>, seq: u64, ev: StreamUiEvent) {
         self.state.speaker.take(&ev);
+        let message = {
+            let live = self.live_turn.borrow();
+            live.as_ref().and_then(|live| live.taken_in(&ev))
+        };
+        if let Some(message) = message {
+            let mut thread = self.state.active_thread.borrow_mut();
+            put_turn(&mut thread.turns, message);
+            self.ui.borrow_mut().thread = thread.clone();
+        }
         let is_news = match self.live_turn.borrow_mut().as_mut() {
             Some(live) => live.take(&ev),
             None => false,
@@ -3799,11 +3805,7 @@ impl ViewerController {
                             existing.project_slug = Some(slug.clone());
                         }
                     }
-                    if let Some(pos) = th.turns.iter().position(|t| t.turn_id == Some(id)) {
-                        th.turns[pos] = turn;
-                    } else {
-                        th.turns.push(turn);
-                    }
+                    put_turn(&mut th.turns, turn);
                 }
                 {
                     let mut ui = self.ui.borrow_mut();

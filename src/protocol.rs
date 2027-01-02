@@ -1526,6 +1526,9 @@ pub enum Reply {
     InboxRemoved {
         conversation_id: u64,
         turn_id: u64,
+        /// The running turn took it in: it is part of the conversation, below that turn.
+        #[serde(default, skip_serializing_if = "is_false")]
+        taken_in: bool,
     },
     /// Reply to `ThreadNotify` when `kind == Question` and the user answers.
     QuestionAnswered {
@@ -4131,6 +4134,12 @@ mod tests {
             Reply::InboxRemoved {
                 conversation_id: 7,
                 turn_id: 15,
+                taken_in: false,
+            },
+            Reply::InboxRemoved {
+                conversation_id: 7,
+                turn_id: 15,
+                taken_in: true,
             },
             Reply::QuestionAnswered {
                 answer: "Yes".to_string(),

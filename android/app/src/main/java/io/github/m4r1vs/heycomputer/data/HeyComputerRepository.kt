@@ -72,6 +72,8 @@ data class ActiveTurnSnapshot(
     val startedBy: CardKey? = null,
     /** Follow-ups from any device that wait for its end, the oldest first. */
     val waiting: List<InboxMessage> = emptyList(),
+    /** Those that it has taken in since, which stay below it. */
+    val takenIn: List<InboxMessage> = emptyList(),
 ) {
     /**
      * Whether something of it can still be seen or answered live. A view that broke off keeps its question, but
@@ -1130,7 +1132,13 @@ class HeyComputerRepository(
                     waiting = current.waiting.filter { it.turnId != reply.message.turnId } + reply.message,
                 )
 
-                is Reply.InboxRemoved -> current.copy(waiting = current.waiting.filter { it.turnId != reply.turnId })
+                is Reply.InboxRemoved -> {
+                    val (gone, waiting) = current.waiting.partition { it.turnId == reply.turnId }
+                    current.copy(
+                        waiting = waiting,
+                        takenIn = if (reply.takenIn) current.takenIn + gone else current.takenIn,
+                    )
+                }
 
                 // A refused request: no other reply follows.
                 is Reply.Error -> current.copy(

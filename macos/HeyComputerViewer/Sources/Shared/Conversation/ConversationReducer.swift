@@ -94,7 +94,8 @@ public struct ConversationReducer: Sendable {
             change(&state, turnId, stream) { clearQuestion(&$0, answer: answer, nowMs: nowMs) }
         case .queued(_, let message):
             queue(&state, message, stream: stream)
-        case .unqueued(let turnId):
+        case .unqueued(let turnId, let isTakenIn):
+            if isTakenIn { keep(&state, turnId) }
             leaveQueue(&state, turnId)
         case .chunk(let turnId, let delta, let html, let segments):
             change(&state, turnId, stream) { append(&$0, delta: delta, html: html, segments: segments) }
@@ -225,6 +226,21 @@ public struct ConversationReducer: Sendable {
     }
 
     // MARK: - How a stream ends
+
+    /// The running turn has taken the message in, which stays below it, as the store has it too.
+    private func keep(_ state: inout ConversationState, _ turnId: UInt64) {
+        guard shown(state, turnId) == nil else { return }
+        for case .turn(let running) in state.items {
+            guard let message = running.queued.first(where: { $0.turnId == turnId }) else { continue }
+            let turn = ViewerTurn(
+                id: String(turnId), turnId: turnId, conversationId: running.turn.turnId, prompt: message.text, origin: "typed"
+            )
+            var item = ConversationTurn(key: state.takeKey(), turn: turn)
+            item.root = running.root
+            state.insert(item)
+            return
+        }
+    }
 
     /// The stream has ended. If it said how its turn did, that one has no stream any more.
     private func lose(_ state: inout ConversationState, _ stream: UInt64?) {

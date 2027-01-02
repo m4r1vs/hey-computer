@@ -354,6 +354,28 @@ impl LiveTurnView {
         std::mem::replace(&mut self.pending_question, question)
     }
 
+    /// The message that the event says this turn has taken in: it is in the
+    /// conversation now, as the store has it too. To be asked before [`Self::take`].
+    pub fn taken_in(&self, event: &StreamUiEvent) -> Option<ViewerTurn> {
+        let StreamUiEvent::InboxRemoved {
+            turn_id,
+            taken_in: true,
+            ..
+        } = event
+        else {
+            return None;
+        };
+        let mut waiting = self.queued_messages.iter();
+        let message = waiting.find(|message| message.turn_id == Some(*turn_id))?;
+        let turn = Self {
+            turn_id: Some(*turn_id),
+            conversation_id: self.conversation_id,
+            status: "completed".to_string(),
+            ..Self::begin(message.text.clone(), false)
+        };
+        Some(live_turn_to_viewer_turn(&turn, None, false))
+    }
+
     pub fn remove_waiting(&mut self, turn: u64) {
         self.queued_messages
             .retain(|message| message.turn_id != Some(turn));
@@ -431,6 +453,22 @@ pub struct ViewRenderEnv<'a> {
 Thread View
 -------------------------------------------------------------------------- */
 
+/// Where a turn goes that is not in the conversation yet: above the messages that
+/// it has taken in, which are newer.
+fn place_of(turns: &[ViewerTurn], turn_id: Option<u64>) -> usize {
+    let newer = |turn: &ViewerTurn| turn_id.is_some() && turn.turn_id > turn_id;
+    turns.iter().position(newer).unwrap_or(turns.len())
+}
+
+/// Puts the turn into the conversation, over what was there of it.
+pub fn put_turn(turns: &mut Vec<ViewerTurn>, turn: ViewerTurn) {
+    let known = |other: &ViewerTurn| turn.turn_id.is_some() && other.turn_id == turn.turn_id;
+    match turns.iter().position(known) {
+        Some(at) => turns[at] = turn,
+        None => turns.insert(place_of(turns, turn.turn_id), turn),
+    }
+}
+
 pub fn render_thread_view(container: &gtk4::Box, env: &ViewRenderEnv<'_>) -> ViewRenderResult {
     clear_box(container);
     let mut result = ViewRenderResult::default();
@@ -457,11 +495,9 @@ pub fn render_thread_view(container: &gtk4::Box, env: &ViewRenderEnv<'_>) -> Vie
     if let Some(live) = env.live_turn
         && !live_consumed
     {
-        display_turns.push((
-            live_turn_to_viewer_turn(live, None, env.ui.drop_cap_enabled),
-            true,
-            Some(live),
-        ));
+        let at = place_of(&thread.turns, live.turn_id);
+        let turn = live_turn_to_viewer_turn(live, None, env.ui.drop_cap_enabled);
+        display_turns.insert(at, (turn, true, Some(live)));
     }
 
     let plain_turns: Vec<ViewerTurn> = display_turns.iter().map(|(t, _, _)| t.clone()).collect();
@@ -603,15 +639,12 @@ fn render_turn_card(
         .css_classes(["md"])
         .build();
 
-    // Another turn has answered it, and these words are only for programs
-    let taken = !is_live && store::taken_by(turn.markdown.trim()).is_some();
-    let markdown = if taken { "" } else { &turn.markdown };
     let session = render_turn_markdown_and_cards(
         &body_box,
         MarkdownTurnContext {
             turn_key: &turn.id,
             turn_id: turn.turn_id,
-            markdown,
+            markdown: &turn.markdown,
             streaming: is_live,
             widgets: &turn.widgets,
             superseded_cards: superseded,
@@ -640,7 +673,7 @@ fn render_turn_card(
 
     append_turn_status_banners(&card, turn);
 
-    if !is_live && !markdown.trim().is_empty() {
+    if !is_live && !turn.markdown.trim().is_empty() {
         card.append(&build_turn_foot(turn, env.callbacks));
     }
 
@@ -1162,5 +1195,48 @@ fn format_duration_ms(ms: u64) -> String {
     } else {
         let secs = ms / 1000;
         format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn turn(id: u64) -> ViewerTurn {
+        let live = LiveTurnView {
+            turn_id: Some(id),
+            ..LiveTurnView::begin(String::new(), false)
+        };
+        live_turn_to_viewer_turn(&live, None, false)
+    }
+
+    #[test]
+    fn a_message_that_the_answer_takes_in_stays_below_it() {
+        let live = LiveTurnView {
+            turn_id: Some(4),
+            queued_messages: vec![InboxMessage {
+                at_ms: 0,
+                from: "user".to_string(),
+                text: "And back?".to_string(),
+                turn_id: Some(5),
+            }],
+            ..LiveTurnView::begin("Trains".to_string(), false)
+        };
+        let removed = |taken_in| StreamUiEvent::InboxRemoved {
+            conversation_id: 1,
+            turn_id: 5,
+            taken_in,
+        };
+        assert!(live.taken_in(&removed(false)).is_none());
+        let message = live.taken_in(&removed(true)).unwrap();
+        assert_eq!(message.prompt, "And back?");
+        assert!(!message.is_active());
+
+        let mut turns = vec![turn(1)];
+        put_turn(&mut turns, message);
+        put_turn(&mut turns, turn(4));
+        put_turn(&mut turns, turn(5));
+        let ids: Vec<_> = turns.iter().map(|turn| turn.turn_id).collect();
+        assert_eq!(ids, [Some(1), Some(4), Some(5)]);
     }
 }

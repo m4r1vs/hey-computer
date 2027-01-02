@@ -121,6 +121,7 @@ import io.github.m4r1vs.heycomputer.widget.CardPhotos
 import io.github.m4r1vs.heycomputer.widget.replacedCards
 import io.github.m4r1vs.heycomputer.wire.FailReason
 import io.github.m4r1vs.heycomputer.wire.InputSource
+import io.github.m4r1vs.heycomputer.wire.Lane
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
 import io.github.m4r1vs.heycomputer.wire.StatusNote
 import io.github.m4r1vs.heycomputer.wire.StatusNoteKind
@@ -345,14 +346,17 @@ internal fun ThreadDetailScreen(
 
     // Only for a new last turn: scrolling on every chunk would take a reader back to the start of the
     // answer. A thread opens at its last turn, and is not scrolled again when the activity is recreated.
+    val placed = placedTurns(turns, matchingActiveTurn?.takeIf { showLiveSnapshot })
     val lastItem = when {
         showLiveSnapshot -> matchingActiveTurn.turnId ?: PENDING_TURN
-        else -> turns.lastOrNull()?.id
+        // The answer, and not what it has taken in below it.
+        else -> (turns.lastOrNull { !it.isTakenIn } ?: turns.lastOrNull())?.id
     }
     var scrolledTo by rememberSaveable(conversationId) { mutableStateOf<Long?>(null) }
     LaunchedEffect(lastItem) {
         if (lastItem == null || lastItem == scrolledTo) return@LaunchedEffect
-        val index = turns.size - (if (showLiveSnapshot) 0 else 1) + (if (loaded.hasMore) 1 else 0)
+        val own = if (showLiveSnapshot) placed.above.size else turns.indexOfLast { it.id == lastItem }
+        val index = own + (if (loaded.hasMore) 1 else 0)
         if (scrolledTo == null) listState.scrollToItem(index) else listState.animateScrollToItem(index)
         scrolledTo = lastItem
     }
@@ -650,16 +654,14 @@ internal fun ThreadDetailScreen(
                             }
                         }
 
-                        items(
-                            items = turns,
-                            key = { "turn_${it.id}" },
-                        ) { turn ->
+                        fun turnItems(turns: List<TurnRecord>) = items(turns, key = { "turn_${it.id}" }) { turn ->
                             TurnItem(
                                 turn = turn,
                                 cards = cards,
                                 onCopy = { copyTextToClipboard(context, it) },
                             )
                         }
+                        turnItems(placed.above)
 
                         if (showLiveSnapshot && matchingActiveTurn != null) {
                             item(key = "live_snapshot") {
@@ -678,6 +680,8 @@ internal fun ThreadDetailScreen(
                                 )
                             }
                         }
+
+                        turnItems(placed.below)
 
                         items(waiting, key = { "waiting_${it.turnId}" }) { message ->
                             val turnId = message.turnId ?: return@items
@@ -764,6 +768,28 @@ private fun OlderTurns(hasFailed: Boolean, onRetry: () -> Unit) {
 /** What the server stores as the answer of a message that the running turn took in, which has the real one. */
 private val TAKEN_IN = Regex("""\((addressed in|answered runtime question on active) turn #\d+\)""")
 
+private val TurnRecord.isTakenIn get() = TAKEN_IN.matches(answer)
+
+internal class PlacedTurns(val above: List<TurnRecord>, val below: List<TurnRecord>)
+
+/** Where [turns] stand around the [live] one: below it is what it has taken in, which the store may not tell yet. */
+internal fun placedTurns(turns: List<TurnRecord>, live: ActiveTurnSnapshot?): PlacedTurns {
+    val id = live?.turnId ?: return PlacedTurns(turns, emptyList())
+    val (above, below) = turns.partition { it.id <= id }
+    val untold = live.takenIn.filter { message -> turns.none { it.id == message.turnId } }.mapNotNull { message ->
+        TurnRecord(
+            id = message.turnId ?: return@mapNotNull null,
+            lane = Lane.THREAD,
+            status = TurnStatus.COMPLETED,
+            conversationId = live.conversationId ?: id,
+            createdAtMs = message.atMs,
+            request = message.text,
+            answer = "",
+        )
+    }
+    return PlacedTurns(above, (below + untold).sortedBy { it.id })
+}
+
 @Composable
 private fun TurnItem(
     turn: TurnRecord,
@@ -787,7 +813,7 @@ private fun TurnItem(
 
         Steps(notes = turn.statusNotes)
 
-        val answer = turn.answer.takeUnless(TAKEN_IN::matches).orEmpty()
+        val answer = if (turn.isTakenIn) "" else turn.answer
         if (answer.isNotBlank() || turn.widgets.isNotEmpty()) {
             AnswerContent(
                 turnId = turn.id,

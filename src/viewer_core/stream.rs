@@ -103,6 +103,7 @@ pub enum StreamUiEvent {
     InboxRemoved {
         conversation_id: u64,
         turn_id: u64,
+        taken_in: bool,
     },
     Chunk {
         id: u64,
@@ -428,10 +429,12 @@ async fn drive_stream_loop(
             Ok(Reply::InboxRemoved {
                 conversation_id,
                 turn_id,
+                taken_in,
             }) => {
                 on_event(StreamUiEvent::InboxRemoved {
                     conversation_id,
                     turn_id,
+                    taken_in,
                 });
             }
             Ok(Reply::Chunk { id, text }) => {

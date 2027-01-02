@@ -12,7 +12,7 @@
     {"type": "stream_start", "id": 59, "turnId": 59, "prompt": "No, on Saturday.", "hidePrompt": false, "createdAt": "2026-03-02 09:31", "localId": "stream-8", "conversationId": 58},
     {"type": "stream_inbox_queued", "conversationId": 12, "message": {"at_ms": 1700000003000, "from": "user", "text": "No, on Saturday.", "turn_id": 59}, "stream": 7},
     {"type": "stream_inbox_queued", "conversationId": 12, "message": {"at_ms": 1700000003500, "from": "user", "text": "Also show the prices.", "turn_id": 60}, "stream": 7},
-    {"type": "stream_inbox_removed", "conversationId": 12, "turnId": 59, "stream": 7},
+    {"type": "stream_inbox_removed", "conversationId": 12, "turnId": 59, "takenIn": true, "stream": 7},
     {"type": "stream_taken", "localId": "stream-8", "id": 59, "turnId": 59, "takenBy": 58, "as": "absorbed"}
   ],
   "expect": {

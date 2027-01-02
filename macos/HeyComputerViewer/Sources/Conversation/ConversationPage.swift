@@ -229,7 +229,9 @@ struct ConversationPage {
         if let question = turn.turn.pendingQuestion { add(.question, .question(question)) }
         if !TurnBanners.isEmpty(about) { add(.banners, .banners(about)) }
         if !turn.queued.isEmpty { add(.queue, .queue(turn.queued, canNudge: canNudge)) }
-        if !isLive, !isDocument { add(.footer, .footer(about, showsInfo: reader.showsInfo)) }
+        // A message that another turn took in has no answer of its own.
+        let isMessage = turn.turn.status == "completed" && answer.segments.isEmpty
+        if !isLive, !isDocument, !isMessage { add(.footer, .footer(about, showsInfo: reader.showsInfo)) }
         return blocks
     }
 }

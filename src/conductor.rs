@@ -1085,12 +1085,14 @@ impl LiveTurnBuffer {
         self.broadcast_stream(make);
     }
 
-    /// The message of turn `turn_id` does not wait any more.
-    fn remove_waiting(&mut self, conversation_id: u64, turn_id: u64) {
+    /// The message of turn `turn_id` does not wait any more. `taken_in` by this
+    /// turn, or taken back.
+    fn remove_waiting(&mut self, conversation_id: u64, turn_id: u64, taken_in: bool) {
         self.queued_messages.retain(|m| m.turn_id != Some(turn_id));
         self.broadcast_all_streams(|_| Reply::InboxRemoved {
             conversation_id,
             turn_id,
+            taken_in,
         });
     }
 }
@@ -5828,7 +5830,7 @@ impl Conductor {
                 {
                     if let Ok(mut snap) = snapshot.lock() {
                         for (ask, _) in &evicted {
-                            snap.remove_waiting(cid, ask.id);
+                            snap.remove_waiting(cid, ask.id, false);
                         }
                     }
                 }
@@ -9185,7 +9187,7 @@ impl Conductor {
                         if let Some(running) = &thread.running
                             && let Ok(mut snap) = running.handles.snapshot.lock()
                         {
-                            snap.remove_waiting(conv_id, follow.id);
+                            snap.remove_waiting(conv_id, follow.id, true);
                             match follow.sink {
                                 Sink::Stream { tx, .. } => {
                                     send_taken(

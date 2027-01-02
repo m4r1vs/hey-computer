@@ -534,7 +534,12 @@ pub fn turn_record_to_viewer_turn(
     } else {
         clean_display_prompt(&turn.request)
     };
-    let word_count = turn.answer.split_whitespace().count();
+    // Another turn has answered it, and these words are only for programs
+    let markdown = match turn.taken_by() {
+        Some(_) => String::new(),
+        None => turn.answer,
+    };
+    let word_count = markdown.split_whitespace().count();
     let reading_time = if word_count > 0 {
         format!("{} min read", word_count.div_ceil(210).max(1))
     } else {
@@ -552,7 +557,7 @@ pub fn turn_record_to_viewer_turn(
     let morning_brief = is_opening
         && is_morning_brief_turn(turn.origin, turn.schedule_id, &turn.request, thread_title);
     let mut answer = AnswerRenderer::new();
-    let html = answer.render(&turn.answer);
+    let html = answer.render(&markdown);
     let segments = answer.segments(&turn.widgets);
     let created_at = store::format_local_timestamp(turn.created_at_ms);
 
@@ -582,7 +587,7 @@ pub fn turn_record_to_viewer_turn(
         status_notes: turn.status_notes,
         pending_question: turn.pending_question,
         tool_icons: turn.tool_icons,
-        markdown: turn.answer,
+        markdown,
         html,
         segments,
         is_morning_brief: morning_brief,
@@ -1853,6 +1858,17 @@ mod tests {
                 "ViewerTurn.hide_prompt must be true for {req:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_message_that_was_taken_in_has_no_answer_of_its_own() {
+        let words = store::answer_of_taken(crate::protocol::TakenAs::Absorbed, 4);
+        let turn = sample_turn(5, TurnOrigin::Typed, "And back?", &words);
+        let shown = turn_record_to_viewer_turn(turn, false, "Thread", false, None);
+        assert_eq!(shown.prompt, "And back?");
+        assert_eq!(shown.markdown, "");
+        assert!(shown.segments.is_none_or(|segments| segments.is_empty()));
+        assert_eq!(shown.word_count, 0);
     }
 
     #[test]
