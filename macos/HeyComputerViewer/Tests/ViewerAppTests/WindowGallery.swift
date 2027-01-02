@@ -64,7 +64,7 @@ final class WindowGallery: XCTestCase {
                     let state = try await Self.state(file, scene, in: folder)
                     let window = WindowView(appState: state)
                     try await draw(scene.rawValue, window)
-                    if scene == .thread, name == "olive" || name == "yellow" { try await Self.speak(state) { try await draw($0, window, NSSize(width: 1_120, height: 1_250)) } }
+                    if scene == .thread || scene == .list, name == "olive" { try await Self.speak(state) { try await draw("\(scene.rawValue)-\($0)", window, NSSize(width: 1_120, height: 1_250)) } }
                     // Down to the one that failed.
                     if scene == .list, name == "olive" {
                         try await draw("list-tall", window, NSSize(width: 1_120, height: 1_250))
@@ -175,23 +175,22 @@ final class WindowGallery: XCTestCase {
         await state.bridge.stop()
     }
 
-    /// The button of an empty composer, and with words coming in, and an answer that is read aloud.
+    /// The voice: an answer that is read aloud, and a key that cannot be seen.
     private static func speak(_ state: AppState, draw: (String) async throws -> Void) async throws {
         let settings = try XCTUnwrap(UserDefaults(suiteName: "hc-gallery"))
         defer { settings.removePersistentDomain(forName: "hc-gallery") }
-        let words = OSAllocatedUnfairLock(initialState: "Which one is less crowded?")
         let voice = VoiceController(
             window: state, prompt: AppState(isPrompt: true),
-            surroundings: .init(places: { (nil, nil) }, show: { _ in }, settle: {}, hasKeyboard: { true }, explain: { _ in }),
-            settings: settings, source: ReadySource(), makeEar: { ToldEar(words) }, voice: SilentVoice()
+            surroundings: .init(places: { (nil, nil) }, show: { _ in }, settle: {}, hasKeyboard: { true }, explain: { _, _ in }),
+            settings: settings, source: ReadySource(), makeEar: { ToldEar(.init(initialState: "")) }, voice: SilentVoice(),
+            tap: HoldKeyTap(isAllowed: { false })
         )
-        try await draw("voice")
-        voice.toggleDictation(into: state)
-        // Dictation stops what is read, so the two are together only here, to be seen in one picture.
         voice.reader.read(["It leaves at nine."], in: .en, of: SpokenAnswers.name(ofTurn: 3), isWhole: true)
-        try await draw("dictating")
-        _ = voice.escape()
-        voice.reader.stop()
+        try await draw("reading")
+        voice.start()
+        state.conversation.view.scroll(to: .y(150))
+        try await draw("no-key")
+        voice.stop()
     }
 
     private static func card(_ fixture: String) throws -> some View {
@@ -203,7 +202,7 @@ final class WindowGallery: XCTestCase {
         ).environment(\.codeColors, AssetResolver.codeColors(bootAssetsDir: nil))
     }
 
-    private enum Scene: String, CaseIterable { case list, search, none, thread, working, queued, question, switcher, document, notices }
+    enum Scene: String, CaseIterable { case list, search, none, thread, working, queued, question, switcher, document, notices }
 
     /// What the bridge would say, of which the app asks for the list and the conversation.
     private static let bridge = #"""
@@ -218,7 +217,7 @@ final class WindowGallery: XCTestCase {
     }
     """#
 
-    private static func state(_ palette: URL, _ scene: Scene, in folder: URL, isPrompt: Bool = false) async throws -> AppState {
+    static func state(_ palette: URL, _ scene: Scene, in folder: URL, isPrompt: Bool = false) async throws -> AppState {
         let question = PendingQuestion(question: "Do you want me to book the ferry at nine?", kind: "yes_no", askedAtMs: 1)
         func words(_ count: Int) -> String {
             (1...count).map { "<h2>Part \($0)</h2><p>The ferry to the island leaves from the <strong>north quay</strong> at \($0) o'clock. It takes the long way when the wind is from the west, and nobody minds.</p><ul><li>a rope</li><li>a lamp</li></ul>" }.joined()

@@ -60,6 +60,9 @@ public struct WindowView: View {
             ?? appState.copy.brand.app
     }
 
+    private var lacksKey: Bool { appState.voice?.lacksKey == true }
+    private var noteHeight: CGFloat { lacksKey ? 40 : 0 }
+
     public var body: some View {
         content
         .sheet(item: $appState.snippetConfirmRequest) { request in
@@ -125,14 +128,14 @@ public struct WindowView: View {
 
                 // Stays while the list is shown.
                 ConversationHost(
-                    model: appState.conversation, topInset: Self.topInset, bottomInset: bottomInset,
+                    model: appState.conversation, topInset: Self.topInset + noteHeight, bottomInset: bottomInset,
                     changesHeight: composerHeight.changes
                 )
                     .opacity(appState.showsList ? 0 : 1)
                     .allowsHitTesting(!appState.showsList)
                     .accessibilityHidden(appState.showsList)
 
-                if appState.showsList { ConversationListPage(appState: appState, topInset: Self.topInset - 24) }
+                if appState.showsList { ConversationListPage(appState: appState, topInset: Self.topInset - 24 + noteHeight) }
                 if hasComposer { composer }
                 bar
                 notices
@@ -273,13 +276,31 @@ public struct WindowView: View {
         }
         .padding(.top, Self.barInset + Self.barHeight + 8)
         .padding(.horizontal, 12)
-        .allowsHitTesting(appState.findVisible || !appState.toasts.isEmpty)
+        .allowsHitTesting(appState.findVisible || lacksKey || !appState.toasts.isEmpty)
+    }
+
+    /// For who did not want it at the start. Else the key does nothing, and nobody knows why.
+    private var keyNote: some View {
+        HStack(spacing: 8) {
+            Text(appState.copy.voice.keyTitle).foregroundStyle(.quiet)
+            Button(appState.copy.voice.openSettings) { VoicePermissions.openSettings(.key) }
+                .buttonStyle(.plain)
+                .foregroundStyle(.accentText)
+        }
+        .font(.system(size: 12.5, weight: .medium))
+        .lineLimit(1)
+        .padding(.horizontal, 14)
+        .frame(height: 32)
+        // What is read scrolls by below it.
+        .modifier(PaperGlass(shape: .capsule, isDark: isDark))
+        .help(appState.copy.voice.key)
     }
 
     // MARK: - Floating Liquid Glass Toast Stack
 
     private var toastOverlay: some View {
         VStack(spacing: 8) {
+            if lacksKey { keyNote }
             ForEach(appState.toasts) { toast in
                 GlassEffectContainer(spacing: 8) {
                     HStack(spacing: 8) {
@@ -816,7 +837,5 @@ private struct WindowComposer: View {
     var body: some View {
         FloatingComposerView(appState: appState, stage: stage, onHeightChanged: onHeightChanged)
             .background { ComposerFace(stage, accent: appState.themeManager.accent, isOnPaper: true).padding(.top, -WaveBar.room) }
-            // The list of conversations has none.
-            .onDisappear { appState.voice?.cancelDictation(into: appState) }
     }
 }

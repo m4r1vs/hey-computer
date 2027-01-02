@@ -19,9 +19,6 @@ public final class ComposerStage {
     /// Where the glass is on its way between the menu bar and the composer.
     public let way = Way()
 
-    /// How loud the voice is, from 0 to 1, for as long as it listens.
-    public var level: () -> Double = { 0 }
-
     /// How far the sheet on which the face sits begins below the upper edge of the page, and how far the composer
     /// does. Without a page the face sits on the composer.
     public var sheetTop: CGFloat? { didSet { if sheetTop != oldValue { moveLine() } } }
@@ -70,16 +67,11 @@ public final class ComposerStage {
         draw()
     }
 
-    /// Something of it is between the menu bar and the composer.
-
     /// A drop comes out of the menu bar, with the face in it.
     public func comeOut() { move { $0.comeOut() } }
 
     /// How large the words in the drop are. Nothing if there are none.
-    public func hold(_ words: CGSize) {
-        if words.width > 0 { bar.hear() }
-        move { $0.hold(words) }
-    }
+    public func hold(_ words: CGSize) { move { $0.hold(words) } }
 
     /// It becomes the composer, and the face jumps to its seat.
     public func becomeField(isQuick: Bool) {
@@ -107,7 +99,6 @@ public final class ComposerStage {
 
     private func stepDrop(_ seconds: Double) {
         guard drop.isMoving || drop.isHeld else { return }
-        drop.level = bar.state == .listening ? bar.heard : 0
         switch drop.step(seconds) {
         case .lands: bar.land()
         case .packs: drop.take(from: bar.placeInSight.map { CGPoint(x: $0.x + drop.field.minX, y: $0.y + drop.field.minY) })
@@ -149,7 +140,6 @@ public final class ComposerStage {
     }
 
     func advance(_ seconds: Double) {
-        if bar.state == .listening { bar.loudness = level() }
         stepDrop(seconds)
         bar.advance(seconds)
         time += seconds
@@ -458,7 +448,7 @@ public struct ComposerFace: NSViewRepresentable {
 
 public final class SeatView: NSView {
     let bead = Bead(size: WaveBar.face.size)
-    private let stage: ComposerStage
+    let stage: ComposerStage
     private var tracking: (area: NSTrackingArea, view: NSView)?
 
     init(_ stage: ComposerStage) {

@@ -1,6 +1,6 @@
 import Foundation
 
-/// Listens while a key is held, or while somebody dictates. Of several that ask, one gets the microphone.
+/// Listens while a key is held. A short hold, and one without a word, is a tap.
 @MainActor
 public final class Listener {
     public typealias Handler = @MainActor (HoldEvent) -> Void
@@ -9,13 +9,10 @@ public final class Listener {
     private final class Hold {
         let id: Int
         let began: ContinuousClock.Instant
-        /// With a key. Then a short one, and one without a word, is a tap.
-        let isKey: Bool
         let ear: any Ear
         let handler: Handler
         var limit: Task<Void, Never>?
         var listening: Task<Void, any Error>?
-        var loudness = Loudness()
         var isOpen = false
         var hasWords = false
         /// The verdict is out.
@@ -23,14 +20,14 @@ public final class Listener {
         /// Nobody wants its words any more.
         var isCancelled = false
 
-        init(id: Int, began: ContinuousClock.Instant, isKey: Bool, ear: any Ear, handler: @escaping Handler) {
-            (self.id, self.began, self.isKey, self.ear, self.handler) = (id, began, isKey, ear, handler)
+        init(id: Int, began: ContinuousClock.Instant, ear: any Ear, handler: @escaping Handler) {
+            (self.id, self.began, self.ear, self.handler) = (id, began, ear, handler)
         }
 
         func tell(_ what: HoldEvent.What) { handler(HoldEvent(id: id, what: what)) }
     }
 
-    /// For the key. It may lie under something.
+    /// Something may lie on the key.
     public static let longest: Duration = .seconds(60)
     /// After the key is up. It takes a third of a second and half a second at most.
     private static let patience: Duration = .seconds(4)
@@ -72,12 +69,12 @@ public final class Listener {
 
     /// Whatever listens now ends, with its words.
     public func begin(
-        isKey: Bool, at time: ContinuousClock.Instant = .now, longest: Duration = Listener.longest,
+        at time: ContinuousClock.Instant = .now, longest: Duration = Listener.longest,
         _ handler: @escaping Handler
     ) {
         end(at: time)
         count += 1
-        let hold = Hold(id: count, began: time, isKey: isKey, ear: next ?? makeEar(), handler: handler)
+        let hold = Hold(id: count, began: time, ear: next ?? makeEar(), handler: handler)
         next = nil
         self.hold = hold
         hold.tell(.down)
@@ -98,17 +95,17 @@ public final class Listener {
         }
     }
 
-    /// The key is up, or the button pressed again.
+    /// The key is up.
     public func end(at time: ContinuousClock.Instant = .now) {
         guard let hold = letGo() else { return }
-        if hold.isKey, hold.began.duration(to: time) < HoldVerdict.shortest {
+        if hold.began.duration(to: time) < HoldVerdict.shortest {
             source.stop {}
             judge(hold, .tap)
             drop(hold.ear)
             return
         }
         // Words are on the screen already, so the answer to "tap or not" need not wait.
-        if hold.hasWords || !hold.isKey { judge(hold, .speech) }
+        if hold.hasWords { judge(hold, .speech) }
         finishing = hold
         source.stop { [weak self] in
             Task { @MainActor in await self?.finish(hold) }
@@ -151,7 +148,7 @@ public final class Listener {
         guard !hold.isCancelled else { return }
         if let text {
             if !hold.isOver { judge(hold, text.isEmpty ? .tap : .speech) }
-            if !(text.isEmpty && hold.isKey && !hold.hasWords) { hold.tell(.text(text)) }
+            if !text.isEmpty || hold.hasWords { hold.tell(.text(text)) }
             prepare()
         } else {
             hold.isOver = true
@@ -163,14 +160,12 @@ public final class Listener {
     private func take(_ event: SoundEvent, of hold: Hold) {
         guard self.hold === hold else { return }
         switch event {
-        case .samples(let samples):
-            if !hold.isOpen {
-                hold.isOpen = true
-                hold.tell(.open)
-            }
-            if let level = hold.loudness.take(samples, at: .now) { hold.tell(.level(level)) }
+        case .samples:
+            guard !hold.isOpen else { return }
+            hold.isOpen = true
+            hold.tell(.open)
         case .failed:
-            let early = hold.isKey ? HoldVerdict.shortest - hold.began.duration(to: .now) : .zero
+            let early = HoldVerdict.shortest - hold.began.duration(to: .now)
             guard early > .zero else { return fail(hold) }
             // A tap needs no microphone, and it can still become one.
             Task { [weak self] in
