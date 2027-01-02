@@ -11,8 +11,6 @@ final class PictureClock: NSObject {
     private var frames: CADisplayLink?
     private var wake: Timer?
     private var last: Double?
-    /// A test says itself how much time has passed.
-    static var isStopped = false
 
     init(view: NSView, pace: @escaping () -> Double, advance: @escaping (Double) -> Void) {
         (self.view, self.pace, self.advance) = (view, pace, advance)
@@ -37,7 +35,7 @@ final class PictureClock: NSObject {
 
     /// To be called after everything that changes the pace.
     @objc func schedule() {
-        guard let view, view.window?.occlusionState.contains(.visible) == true, !Self.isStopped else { return stop() }
+        guard let view, view.window?.occlusionState.contains(.visible) == true else { return stop() }
         let pace = pace()
         if last == nil { last = CACurrentMediaTime() }
         guard pace <= 0.1 else {
