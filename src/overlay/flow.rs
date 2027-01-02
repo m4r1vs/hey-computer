@@ -9,8 +9,8 @@
 //! - **Spoken words go where the user looks** ([`Destination`]): a question is answered, the app's
 //!   window with the focus goes on, and everything else is new. The places are asked when the key goes
 //!   down, because the field takes the focus away.
-//! - **The button and Space in the empty field are keys of the field.** What is said with them is for the
-//!   conversation here, like what is typed.
+//! - **The button is a key of the field, and so is Space below an answer while the field is empty.** What is
+//!   said with them is for the conversation here, like what is typed.
 //! - **Who speaks gets a spoken answer.** It is read from the stream, so the stream stays until the end.
 
 use std::cell::{Cell, RefCell};
@@ -134,6 +134,8 @@ pub struct Flow {
     pressed: Cell<Instant>,
     /// The next hold is one that began in the field.
     here: Cell<bool>,
+    /// Space is down, and a hold began with it.
+    space: Cell<bool>,
     listening: RefCell<Option<Listening>>,
     /// The words that came while the key was down.
     heard: Cell<bool>,
@@ -219,6 +221,7 @@ impl Flow {
             hold: Cell::new(0),
             pressed: Cell::new(Instant::now()),
             here: Cell::new(false),
+            space: Cell::new(false),
             listening: RefCell::default(),
             heard: Cell::new(false),
             app: RefCell::default(),
@@ -314,7 +317,7 @@ impl Flow {
         keys.connect_key_released(move |_, key, _, _| {
             if let Some(flow) = weak.upgrade()
                 && key == gdk::Key::space
-                && flow.is_held_here()
+                && flow.space.take()
             {
                 feed::press("stop");
             }
@@ -412,6 +415,7 @@ impl Flow {
         self.leave_turn();
         self.speaker.stop();
         self.listening.take();
+        self.space.set(false);
         self.tell_caller(false);
         self.subject.take();
         self.context.take();
@@ -949,10 +953,13 @@ impl Flow {
             gdk::Key::_1 if alt => return self.answer_yes_no(true),
             gdk::Key::_2 if alt => return self.answer_yes_no(false),
             // The keyboard repeats a key that is held
-            gdk::Key::space if self.is_held_here() => {}
+            gdk::Key::space if self.space.get() => {}
             gdk::Key::space
-                if self.field.text.has_focus() && self.field.button.job() == Some(Job::Dictate) =>
+                if self.at.get() == At::Reading
+                    && self.field.text.has_focus()
+                    && self.field.button.job() == Some(Job::Dictate) =>
             {
+                self.space.set(true);
                 self.hold_here();
             }
             _ => return false,
