@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import ViewerCards
 
 /// Where the blocks are in the floating prompt, which has no page around them: what was asked is a
 /// bubble at the right, and all of its answer, with the cards, lies on one sheet at the left.
@@ -45,6 +46,8 @@ public struct SheetStack: Equatable {
     static let shift: CGFloat = 40
     /// From a text to a card on the same sheet, which has room of its own inside.
     static let gapAtCard: CGFloat = 10
+    /// Below the end of the newest answer or question: the face of the composer stands in front of it there.
+    static let endRoom: CGFloat = 36
     /// Of a sheet with nothing but a line of small print, as below a last card.
     static let slim = Padding(top: 10, bottom: 10)
 
@@ -87,6 +90,12 @@ public struct SheetStack: Equatable {
             height = y + padding.bottom
             sheets.append(Sheet(blocks: run, isPrompt: isPrompt, isQuestion: items[run.lowerBound].kind == .question, top: top, height: height - top))
         }
+        // A question has it inside.
+        guard let last = sheets.last, !last.isPrompt, !last.isQuestion else { return }
+        let end = last.blocks.upperBound - 1
+        let has = items[end].kind == .card ? CardMetrics.padding : height - tops[end] - items[end].height
+        sheets[sheets.count - 1].height += Self.endRoom - has
+        height += Self.endRoom - has
     }
 
     private static func gap(above item: Item, below last: Item) -> CGFloat {

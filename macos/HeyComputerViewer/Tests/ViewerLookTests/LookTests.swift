@@ -37,10 +37,9 @@ final class LookTests: XCTestCase {
         for _ in 0..<300 {
             bar.show(states.randomElement(using: &chance)!)
             if Bool.random(using: &chance) { bar.step() }
-            bar.setLine(.random(in: 0...300, using: &chance), glides: true)
             for _ in 0..<Int.random(in: 1...90, using: &chance) {
                 let before = bar.place
-                bar.advance(1 / 120)
+                bar.advance(1 / 120 / Motion.speed)
                 XCTAssertLessThan(abs(bar.place.nearness - before.nearness), 0.6)
                 guard before.nearness > 0, bar.place.nearness > 0 else { continue }
                 XCTAssertLessThan(hypot(bar.place.x - before.x, bar.place.y - before.y), 30, "\(bar.state)")

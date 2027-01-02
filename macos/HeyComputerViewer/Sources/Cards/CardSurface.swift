@@ -4,9 +4,9 @@ import ViewerShared
 /// The measures of a card. All on it stands on the one sheet, from one left edge: space and
 /// headings make the groups, and lines are only between rows. A box for each group would be a
 /// third one, in the card and in the window.
-enum CardMetrics {
+public enum CardMetrics {
     static let radius: CGFloat = 30
-    static let padding: CGFloat = 22
+    public static let padding: CGFloat = 22
     /// Of a card about one thing, whose cover is near its corner.
     static let coverPadding: CGFloat = 18
     /// Of a picture or of code: concentric with the card, where a cover is.

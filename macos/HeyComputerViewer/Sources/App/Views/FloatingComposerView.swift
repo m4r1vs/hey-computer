@@ -697,7 +697,7 @@ struct FloatingComposerView: View {
         }
         .buttonStyle(AsDrawn())
         .disabled(!canAct)
-        .animation(.smooth(duration: 0.18), value: action)
+        .animation(.smooth(duration: 0.18).speed(Motion.speed), value: action)
         .help(action.help(appState.copy))
         .accessibilityLabel(action.name(appState.copy))
     }

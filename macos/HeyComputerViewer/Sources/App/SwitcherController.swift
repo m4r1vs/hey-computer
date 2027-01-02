@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import ViewerCards
 import ViewerConversation
+import ViewerLook
 import ViewerShared
 
 /// The switcher without the window: the list of conversations over whatever is open. Called again, it goes away.
@@ -150,7 +151,7 @@ struct SwitcherOverlay: View {
 @MainActor
 @Observable
 final class PromptPresentation {
-    static let fade = 0.22
+    static let fade = 0.22 / Motion.speed
 
     var isOpen = false {
         didSet { if !isOpen { closing += 1 } }

@@ -33,10 +33,11 @@ final class SheetStackTests: XCTestCase {
         XCTAssertEqual(stack.height, 654)
     }
 
+    /// And at the end of all there is so much below the last words that the face does not cover them.
     func testACardHasItsOwnRoomAtTheEdges() {
-        XCTAssertEqual(stack([item(.card, 300)]).sheets, [.init(blocks: 0..<1, isPrompt: false, top: 0, height: 300)])
-        XCTAssertEqual(stack([item(.card, 300), item(.line, 24)]).height, 338)
-        XCTAssertEqual(stack([item(.line, 24)]).height, 44, "a line alone has a slim sheet")
+        XCTAssertEqual(stack([item(.card, 300)]).sheets, [.init(blocks: 0..<1, isPrompt: false, top: 0, height: 314)])
+        XCTAssertEqual(stack([item(.card, 300), item(.line, 24)]).height, 360)
+        XCTAssertEqual(stack([item(.line, 24)]).height, 70, "a line alone has a slim sheet")
         XCTAssertEqual(stack([item(.text, 0)]).height, 0)
     }
 
@@ -271,13 +272,13 @@ final class SheetTests: XCTestCase {
         view.scroll(to: .y(0))
         let end = stage.endY
         XCTAssertEqual(view.shadows.area, CGRect(x: 0, y: 0, width: 640, height: height))
-        XCTAssertEqual(view.edges.colors?.count, 4)
         view.underlap = 64
         XCTAssertEqual(stage.endY, end + 64, "the end can be read above the composer")
         view.scroll(to: .y(20))
         let below = ConversationView.fade
         XCTAssertEqual(view.shadows.area, CGRect(x: 0, y: below, width: 640, height: height - 50 - below))
-        XCTAssertEqual(Double(truncating: view.edges.locations![2]) * height, height - 50, accuracy: 0.01, "nothing fades above the composer")
+        XCTAssertEqual(Double(truncating: try XCTUnwrap(view.edge.locations?.last)) * height, below, accuracy: 0.01)
+        XCTAssertEqual((view.edge.colors?.last as! CGColor?)?.alpha, 1, "nothing fades at the lower edge")
         view.scroll(to: .y(400))
         XCTAssertEqual(view.shadows.area.minY, ConversationView.fade)
         view.underlap = 0

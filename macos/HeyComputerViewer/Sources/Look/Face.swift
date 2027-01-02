@@ -304,9 +304,12 @@ struct Face {
         }
         if isDue(&blinkDue) { close(again: Int.random(in: 0..<5, using: &chance) == 0) }
         if isDue(&pastimeDue) { passTime() }
-        pupils.step(dt); brows.step(dt); lean.step(dt); near.step(dt)
-        leftLift.step(dt); rightLift.step(dt); frown.step(dt); open.step(dt); tilt.step(dt)
-        press.step(dt); blink.step(dt)
+        // A blink, and the time between two of them, is that of a person.
+        blink.step(dt)
+        let fast = dt * Motion.speed
+        pupils.step(fast); brows.step(fast); lean.step(fast); near.step(fast)
+        leftLift.step(fast); rightLift.step(fast); frown.step(fast); open.step(fast); tilt.step(fast)
+        press.step(fast)
         goOnBlinking()
         if turns {
             // It gets going and comes to a stop so slowly that neither catches the eye.
