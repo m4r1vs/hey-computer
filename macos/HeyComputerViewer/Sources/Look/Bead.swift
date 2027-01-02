@@ -45,7 +45,7 @@ final class Bead {
         if drawn?.eyes != now.eyes || drawn?.scale != scale {
             front.contents = picture(scale) { now.drawEyes(glass, in: $0, scale: scale, hasShadow: !trunk.isHidden) }
         }
-        drawn = (trunk.isHidden ? CGMutablePath() : now.body, now.eyes, scale)
+        drawn = (trunk.isHidden ? CGMutablePath() : now.body, now.eyes, Double(scale))
     }
 
     /// Its middle is its origin, its unit is a point, and its y goes down.
