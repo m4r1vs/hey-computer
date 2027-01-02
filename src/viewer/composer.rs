@@ -20,7 +20,7 @@ use super::icons::{Sign, SignIcon};
 use super::markdown_view::clear_box;
 use super::motion::{self, Spring};
 use super::shape::{Blob, Form, SOFT_BURST};
-use super::wave::{Fitting, Pushed, WaveBar};
+use super::wave::{Fitting, WaveBar};
 
 /// Of the button.
 const SIZE: i32 = 48;
@@ -358,10 +358,8 @@ impl ComposerWidgets {
         bar.append(&input);
 
         let button = ActButton::new(false);
-        // At the wall of the vessel, and it goes along when that gives way
-        let pushed = Pushed::by_right_wall(&wave, &button.root);
-        pushed.set_valign(gtk4::Align::End);
-        bar.append(&pushed);
+        button.root.set_valign(gtk4::Align::End);
+        bar.append(&button.root);
         let field = gtk4::Overlay::builder()
             .child(&wave)
             .css_classes(["hc-composer"])

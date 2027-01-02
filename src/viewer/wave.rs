@@ -3,18 +3,15 @@
 //!
 //! It is the lowest layer of a `gtk4::Overlay`, and the text and the buttons lie
 //! on top of it. It paints outside of itself: the face and the drops go about
-//! one face and a half above its upper edge, and a wall reaches out by a few
-//! pixels. So nothing around it may clip (`overflow: hidden`), and what follows
-//! it in the same box must not cover it.
-//!
-//! A button at a wall goes along with that wall when it stands in a [`Pushed`].
+//! one face and a half above its upper edge. So nothing around it may clip
+//! (`overflow: hidden`), and what follows it in the same box must not cover it.
 
 use std::cell::{Cell, OnceCell, RefCell};
 
 use crate::look::Pace;
 use crate::look::bar::{Bar, Carried, Phase, Shape, State, Tones};
 use crate::look::face::Look;
-use gtk4::{glib, graphene, prelude::*, subclass::prelude::*};
+use gtk4::{glib, prelude::*, subclass::prelude::*};
 
 use super::paint::{self, Pose};
 use super::pulse::{self, Lives, Pulse};
@@ -30,8 +27,6 @@ pub struct Fitting {
     pub seat: f64,
 }
 
-type OnGive = Box<dyn Fn([f64; 2])>;
-
 mod imp {
     use super::*;
 
@@ -39,9 +34,7 @@ mod imp {
     pub struct WaveBar {
         pub bar: OnceCell<RefCell<Bar>>,
         pub pulse: Pulse,
-        pub given: Cell<[f64; 2]>,
         pub pose: Cell<Pose>,
-        pub on_give: RefCell<Vec<OnGive>>,
     }
 
     #[glib::object_subclass]
@@ -106,7 +99,6 @@ impl Lives for WaveBar {
 
     fn live(&self, seconds: f64) {
         self.bar().borrow_mut().advance(seconds);
-        self.tell();
     }
 
     fn pace(&self) -> Pace {
@@ -139,20 +131,7 @@ impl WaveBar {
     }
 
     fn change<T>(&self, change: impl FnOnce(&mut Bar) -> T) -> T {
-        let out = pulse::change(self, |widget| change(&mut widget.bar().borrow_mut()));
-        self.tell();
-        out
-    }
-
-    /// Calls those who asked for it, when the bar is not borrowed any more.
-    fn tell(&self) {
-        let imp = self.imp();
-        let given = self.bar().borrow().given();
-        if imp.given.replace(given) != given {
-            for then in imp.on_give.borrow().iter() {
-                then(given);
-            }
-        }
+        pulse::change(self, |widget| change(&mut widget.bar().borrow_mut()))
     }
 
     pub fn set_tones(&self, tones: Tones) {
@@ -202,11 +181,6 @@ impl WaveBar {
         self.bar().borrow().phase()
     }
 
-    /// How far each wall has given way, whenever that changes.
-    pub fn connect_give(&self, then: impl Fn([f64; 2]) + 'static) {
-        self.imp().on_give.borrow_mut().push(Box::new(then));
-    }
-
     /// The face looks at the pointer while that is on `area`, and can be poked
     /// there. The area must reach above the bar, where the face is.
     pub fn follow(&self, area: &impl IsA<gtk4::Widget>) {
@@ -219,65 +193,6 @@ impl WaveBar {
                 Pointer::Release => bar.face.release(),
             });
         });
-    }
-}
-
-mod pushed {
-    use super::*;
-
-    #[derive(Default)]
-    pub struct Pushed {
-        pub by: Cell<f64>,
-    }
-
-    #[glib::object_subclass]
-    impl ObjectSubclass for Pushed {
-        const NAME: &'static str = "HeyComputerPushed";
-        type Type = super::Pushed;
-        type ParentType = gtk4::Widget;
-
-        fn class_init(class: &mut Self::Class) {
-            class.set_layout_manager_type::<gtk4::BinLayout>();
-        }
-    }
-
-    impl ObjectImpl for Pushed {
-        fn dispose(&self) {
-            while let Some(child) = self.obj().first_child() {
-                child.unparent();
-            }
-        }
-    }
-
-    impl WidgetImpl for Pushed {
-        fn snapshot(&self, snapshot: &gtk4::Snapshot) {
-            snapshot.translate(&graphene::Point::new(self.by.get() as f32, 0.0));
-            self.parent_snapshot(snapshot);
-        }
-    }
-}
-
-glib::wrapper! {
-    /// Shows its child a few pixels beside its place. That needs no new layout,
-    /// and the child is still pressed where it stands.
-    pub struct Pushed(ObjectSubclass<pushed::Pushed>)
-        @extends gtk4::Widget,
-        @implements gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget;
-}
-
-impl Pushed {
-    /// `child` goes along with the right wall of `bar`.
-    pub fn by_right_wall(bar: &WaveBar, child: &impl IsA<gtk4::Widget>) -> Self {
-        let pushed: Self = glib::Object::new();
-        child.set_parent(&pushed);
-        let weak = pushed.downgrade();
-        bar.connect_give(move |[_, right]| {
-            if let Some(pushed) = weak.upgrade() {
-                pushed.imp().by.set(right);
-                pushed.queue_draw();
-            }
-        });
-        pushed
     }
 }
 

@@ -11,14 +11,10 @@ class TurnLook(
     val flow: Flow,
     val vessel: Vessel,
     val splash: Splashes,
-    val step: Bump,
     val needsYou: NeedsYou,
 ) {
     @Serializable
-    class Wave(val startMs: Double, val crossingMs: Double, val jump: Jump)
-
-    @Serializable
-    class Jump(val height: Double, val velocity: Double, val damping: Double, val stiffness: Double)
+    class Wave(val startMs: Double, val crossingMs: Double)
 
     @Serializable
     class Flow(val running: Double, val drifting: Double, val glide: Double, val stillAfterMs: Double)
@@ -30,9 +26,6 @@ class TurnLook(
         val pull: Double,
         val damping: Double,
         val stopped: Double,
-        val give: Double,
-        val most: Double,
-        val least: Double,
     )
 
     @Serializable
@@ -121,6 +114,7 @@ class FaceLook(
         val restAfterMs: Long,
         val turnMs: Long,
         val shapeMs: Long,
+        val beatMs: Long,
         val answerMs: Double,
         val puzzledMs: Double,
     )

@@ -223,6 +223,27 @@ fn several_pokes_offend_it() {
     assert_eq!(face.shown_mood(), Mood::Calm);
 }
 
+/// Behind the bar too, where it keeps its shape otherwise.
+#[test]
+fn it_has_another_shape_with_every_beat_of_listening() {
+    let mut face = Face::new(3, Idle::Seated, false);
+    let outline = |face: &Face| format!("{:?}", face.radii());
+    let usual = outline(&face);
+    face.advance(20.0);
+    assert_eq!(outline(&face), usual);
+    face.set_mood(Mood::Listening);
+    let mut before = usual.clone();
+    for _ in 0..12 {
+        face.advance(0.65);
+        let now = outline(&face);
+        assert_ne!(now, before);
+        before = now;
+    }
+    face.set_mood(Mood::Reading);
+    face.advance(2.0);
+    assert_eq!(outline(&face), usual);
+}
+
 #[test]
 fn a_mood_that_is_not_in_the_file_is_noticed() {
     use Mood::*;

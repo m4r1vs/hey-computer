@@ -59,6 +59,7 @@ import androidx.compose.ui.util.lerp
 import io.github.m4r1vs.heycomputer.assistant.PickerConversation
 import io.github.m4r1vs.heycomputer.ui.components.Beat
 import io.github.m4r1vs.heycomputer.ui.components.ComputerMascot
+import io.github.m4r1vs.heycomputer.ui.components.FaceLook
 import io.github.m4r1vs.heycomputer.ui.components.MascotState
 import io.github.m4r1vs.heycomputer.ui.components.Mood
 import io.github.m4r1vs.heycomputer.ui.components.rememberBeatClock
@@ -793,7 +794,7 @@ internal fun EdgeMorph(
                         },
                 ) {
                     Box(Modifier.align(Alignment.Center), Alignment.Center) {
-                        rememberBeatClock(BEAT_MS) {
+                        rememberBeatClock(FaceLook.shared.life.beatMs) {
                             if (isListening && !state.pickerEngaged) {
                                 onBeat()
                                 // So that the tick belongs to what is seen.
@@ -1085,7 +1086,6 @@ internal val ORB_FACE = 40.dp
 
 private val Wakes = listOf(Beat(Mood.HAPPY, 620))
 private const val EYES_OPEN_AT = 0.86f
-private const val BEAT_MS = 650L
 
 /** Shared resting vertical center of the side-key orb for both [EdgeMorph] and [ConversationPicker]. */
 internal fun orbCenterDp(maxWidth: Dp, maxHeight: Dp): Dp =

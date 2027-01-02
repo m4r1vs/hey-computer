@@ -47,37 +47,20 @@ class WaveDrawing(private val bar: WaveBar) {
 
     private fun traceWater() {
         water.rewind()
-        water.moveTo((-bar.left).toFloat(), bar.height.toFloat())
+        water.moveTo(0f, bar.height.toFloat())
         bar.traceSurface { x, y -> water.lineTo(x, y) }
-        water.lineTo((bar.width + bar.right).toFloat(), bar.height.toFloat())
+        water.lineTo(bar.width.toFloat(), bar.height.toFloat())
         water.close()
     }
 
-    /** A rounded rectangle whose ends have given way: each corner is half of an ellipse that is a little too wide. */
     private fun traceWalls() {
-        val width = bar.width.toFloat()
-        val height = bar.height.toFloat()
         val radius = bar.radius.toFloat()
-        val left = bar.left.toFloat()
-        val right = bar.right.toFloat()
         walls.rewind()
-        walls.moveTo(radius, 0f)
-        walls.lineTo(width - radius, 0f)
-        walls.cubicTo(width - radius * (1 - ROUND) + right * ROUND, 0f, width + right, radius * (1 - ROUND), width + right, radius)
-        walls.lineTo(width + right, height - radius)
-        walls.cubicTo(width + right, height - radius * (1 - ROUND), width - radius * (1 - ROUND) + right * ROUND, height, width - radius, height)
-        walls.lineTo(radius, height)
-        walls.cubicTo(radius * (1 - ROUND) - left * ROUND, height, -left, height - radius * (1 - ROUND), -left, height - radius)
-        walls.lineTo(-left, radius)
-        walls.cubicTo(-left, radius * (1 - ROUND), radius * (1 - ROUND) - left * ROUND, 0f, radius, 0f)
-        walls.close()
+        walls.addRoundRect(0f, 0f, bar.width.toFloat(), bar.height.toFloat(), radius, radius, Path.Direction.CW)
     }
 
     private companion object {
         /** More than any screen. */
         const val FAR = 4000f
-
-        /** Of the radius, for the handles of a quarter of a circle. */
-        const val ROUND = 0.5523f
     }
 }

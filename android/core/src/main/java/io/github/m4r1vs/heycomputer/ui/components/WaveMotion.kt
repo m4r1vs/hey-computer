@@ -90,19 +90,12 @@ internal const val BOX_HEIGHT = 140.0
 /** How close to the ends of the box the crest gets. */
 private const val MARGIN = 110.0
 
-/** For so many seconds a step throws a swell out to both sides. */
-private const val SWELL_SECONDS = 1.4
-
 /** The ribbon at one moment, in the lengths of its box. */
 internal class Moment {
     var time = 0.0
 
-    /** Where the wave is highest and the ribbon widest, and how far a step lifts it there. */
+    /** Where the wave is highest and the ribbon widest. */
     var crest = 0.0
-    var lift = 0.0
-
-    /** Since the last step, in seconds. */
-    var since = Double.MAX_VALUE
 
     /** 0 when it drifts, 1 when it runs. */
     var energy = 0.0
@@ -111,21 +104,14 @@ internal class Moment {
 
     /** How far the middle line is below the middle of the box. */
     fun middle(x: Double): Double {
-        val near = near(x)
         val wave = 13 * sin(x / 52 - 3.4 * time) + 4 * sin(x / 83 + 2.1 * time)
-        return (0.3 + 0.7 * near) * wave * (1 + 0.6 * energy) - lift * near
+        return (0.3 + 0.7 * near(x)) * wave * (1 + 0.6 * energy)
     }
 
     /** Half the thickness. It turns over as it runs along, and is thin where you see its edge. */
     fun half(x: Double): Double {
         val facing = cos(x / 105 - 1.5 * time + 0.5 * sin(x / 170 + 0.8 * time))
-        val swell =
-            if (since < SWELL_SECONDS) {
-                12 * bell(abs(x - crest) - 420 * since, 46.0) * (1 - since / SWELL_SECONDS)
-            } else {
-                0.0
-            }
-        val wide = 8 + (20 + 14 * energy) * near(x) + swell
+        val wide = 8 + (20 + 14 * energy) * near(x)
         return 0.8 + (wide + 5) * sqrt(0.1 + 0.9 * facing * facing)
     }
 }
@@ -145,12 +131,9 @@ internal class WaveClock {
     private var energy = 0.0
     private var oldSpeed = flow.drifting
     private var speed = flow.drifting
-    private val jump = Springy(0.001, FaceLook.Spring(look.wave.jump.damping, look.wave.jump.stiffness))
-    private var steppedAt = -1000.0
 
     fun pass(dt: Double) {
         now += dt
-        jump.step(dt)
     }
 
     private fun gone() = exp(-(now - changedAt) / flow.glide)
@@ -178,20 +161,12 @@ internal class WaveClock {
         changedAt = now - flow.glide * 10
     }
 
-    /** The crest jumps from where it is, and a swell runs out to both sides. */
-    fun step() {
-        jump.setOff(jump.value, look.wave.jump.velocity)
-        steppedAt = now
-    }
-
-    val isStill get() = speed == 0.0 && now - changedAt > flow.glide * 4 && !jump.isMoving
+    val isStill get() = speed == 0.0 && now - changedAt > flow.glide * 4
 
     /** Without motion there is one picture for rest and one for work. */
     fun moment(into: Moment, isReduced: Boolean): Moment = into.apply {
         time = look.wave.startMs / 1000 + if (isReduced) 0.0 else phase()
         crest = MARGIN + (BOX_WIDTH - 2 * MARGIN) * (1 - cos(PI * time * 1000 / look.wave.crossingMs)) / 2
-        lift = if (isReduced) 0.0 else jump.value * look.wave.jump.height
-        since = if (isReduced) Double.MAX_VALUE else now - steppedAt
         energy = if (isReduced) this@WaveClock.energy else lerp(this@WaveClock.energy, oldEnergy, gone())
     }
 }
@@ -208,9 +183,6 @@ internal class WaveSurface {
     var isAwake = false
         private set
     var damping = look.damping
-
-    val left get() = height[0]
-    val right get() = height[COLUMNS - 1]
 
     fun step(dt: Double) {
         if (!isAwake) return

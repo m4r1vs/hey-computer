@@ -58,6 +58,15 @@ const TURN_EASE_MS: f64 = 350.0;
 const COLOR_MS: f64 = 150.0;
 
 const DRIFT: [Shape; 3] = [Shape::Cookie9, Shape::Cookie12, Shape::Cookie7];
+/// For each beat of listening another one, and all of them with room for the eyes.
+const LIVELY: [Shape; 6] = [
+    Shape::Cookie9,
+    Shape::Pentagon,
+    Shape::Sunny,
+    Shape::Cookie6,
+    Shape::Cookie12,
+    Shape::Cookie7,
+];
 const POKED: [Shape; 3] = [Shape::Cookie6, Shape::Sunny, Shape::Pentagon];
 
 /// What to fill for one picture of the face.
@@ -250,9 +259,9 @@ impl Face {
     }
 
     pub fn set_mood(&mut self, mood: Mood) {
-        let pastime = self.pastime();
+        let before = (self.pastime(), self.listens());
         let was = std::mem::replace(&mut self.mood, mood);
-        if self.pastime() != pastime {
+        if (self.pastime(), self.listens()) != before {
             self.live();
         } else if was != mood {
             self.wake();
@@ -357,6 +366,11 @@ impl Face {
         !self.reduced && self.idle != Idle::Nothing
     }
 
+    /// Its shape changes with every beat then, so that one sees that it hears.
+    fn listens(&self) -> bool {
+        self.lives() && self.mood == Mood::Listening
+    }
+
     /// Only a calm face looks around. All other moods have something to do.
     fn pastime(&self) -> Pastime {
         match self.mood {
@@ -376,8 +390,10 @@ impl Face {
             self.blink.jump([1.0]);
             self.blinking = BlinkStep::Open;
         }
-        let drifts = self.lives() && self.idle == Idle::Alive;
-        self.shape_due = drifts.then(|| self.now + life.shape_ms / 1000.0);
+        self.shape_due = self.shape_lasts().map(|ms| self.now + ms / 1000.0);
+        if self.shape_due.is_none() && self.shape != Shape::Cookie9 {
+            self.change_shape(&[Shape::Cookie9], data::face().springs.mood);
+        }
         self.glance = [0.0; 2];
         self.pastime_due = None;
         match self.pastime() {
@@ -390,6 +406,16 @@ impl Face {
         }
         self.wake();
         self.aim();
+    }
+
+    /// For how long it keeps a shape, if it changes it by itself.
+    fn shape_lasts(&self) -> Option<f64> {
+        let life = &data::face().life;
+        if self.listens() {
+            Some(life.beat_ms)
+        } else {
+            (self.lives() && self.idle == Idle::Alive).then_some(life.shape_ms)
+        }
     }
 
     fn plan_blink(&mut self) {
@@ -492,7 +518,7 @@ impl Face {
         self.way.go([1.0], self.reduced);
     }
 
-    fn radii(&self) -> Vec<f64> {
+    pub(super) fn radii(&self) -> Vec<f64> {
         morph(&self.from, &self.to, self.way.now())
     }
 
@@ -649,11 +675,13 @@ impl Face {
             self.start_blink(again);
         }
         if is_due(&mut self.shape_due, now) {
-            let look = data::face();
-            if !self.resting && self.reaction.is_none() && !self.pressed {
-                self.change_shape(&DRIFT, look.springs.drift);
+            let springs = &data::face().springs;
+            if self.listens() {
+                self.change_shape(&LIVELY, springs.mood);
+            } else if !self.resting && self.reaction.is_none() && !self.pressed {
+                self.change_shape(&DRIFT, springs.drift);
             }
-            self.shape_due = Some(now + look.life.shape_ms / 1000.0);
+            self.shape_due = self.shape_lasts().map(|ms| now + ms / 1000.0);
         }
         if is_due(&mut self.pastime_due, now) {
             self.pass_time();

@@ -47,24 +47,10 @@ fn face(snapshot: &gtk4::Snapshot, drawn: &Drawn, body: Rgba, eyes: Rgba) {
     fill(snapshot, &drawn.eyes, eyes);
 }
 
-/// The outline of a bar. Where an end has given way, its corners reach out.
+/// The outline of a bar.
 pub fn walls(walls: &Walls) -> gsk::RoundedRect {
-    let Walls {
-        width,
-        height,
-        radius,
-        left,
-        right,
-    } = *walls;
-    let corner = |give: f64| graphene::Size::new((radius + give) as f32, radius as f32);
-    let bounds = graphene::Rect::new(
-        -left as f32,
-        0.0,
-        (width + left + right) as f32,
-        height as f32,
-    );
-    let (left, right) = (corner(left), corner(right));
-    gsk::RoundedRect::new(bounds, left, right, right, left)
+    let bounds = graphene::Rect::new(0.0, 0.0, walls.width as f32, walls.height as f32);
+    gsk::RoundedRect::from_rect(bounds, walls.radius as f32)
 }
 
 /// A bar with its wave and its face, from back to front.

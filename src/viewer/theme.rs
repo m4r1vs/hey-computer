@@ -136,6 +136,15 @@ pub fn app_roles(
         let own = if dark { &desktop.dark } else { &desktop.light };
         roles.extend(own.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
+    // The second color of the wallpaper is only in the theme of the desktop
+    for (second, first) in [
+        ("tertiary-container", "primary-container"),
+        ("on-tertiary-container", "on-primary-container"),
+    ] {
+        if let Some(color) = roles.get(first).cloned() {
+            roles.entry(second.to_string()).or_insert(color);
+        }
+    }
     roles
 }
 
@@ -748,7 +757,7 @@ window.hc-window {
   border-radius: 40px;
   box-shadow: 0 3px 5px -1px rgba(0, 0, 0, 0.14), 0 6px 14px rgba(0, 0, 0, 0.16);
 }
-/* Its body is painted by the wave, because its walls give way */
+/* Its body is painted by the wave */
 .hc-composer-row {
   min-height: 48px;
   padding: 16px 16px 16px 24px;

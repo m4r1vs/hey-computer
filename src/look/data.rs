@@ -151,6 +151,8 @@ pub struct Life {
     pub turn_ms: f64,
     /// How long the body keeps a shape.
     pub shape_ms: f64,
+    /// The same while it listens.
+    pub beat_ms: f64,
     /// How long it looks at a new answer, and wonders why it was stopped.
     pub answer_ms: f64,
     pub puzzled_ms: f64,
@@ -186,8 +188,6 @@ pub struct TurnLook {
     pub flow: Flow,
     pub vessel: Vessel,
     pub splash: Splashes,
-    /// What a step throws up at the crest.
-    pub step: Bump,
     pub tones: Tones,
     pub needs_you: NeedsYou,
 }
@@ -198,16 +198,6 @@ pub struct Crest {
     /// Not at the edge, for the one still picture there is without motion.
     pub start_ms: f64,
     pub crossing_ms: f64,
-    /// What a step does to it.
-    pub jump: CrestJump,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct CrestJump {
-    pub height: f64,
-    pub velocity: f64,
-    #[serde(flatten)]
-    pub kind: Kind,
 }
 
 /// How fast the wave runs while Computer works, and otherwise.
@@ -232,11 +222,6 @@ pub struct Vessel {
     pub damping: f64,
     /// The damping after the work was stopped.
     pub stopped: f64,
-    /// A wall gives way by the height of the wave at it times `give`, and gets
-    /// harder the further it is pushed.
-    pub give: f64,
-    pub most: f64,
-    pub least: f64,
 }
 
 #[derive(Debug, Deserialize)]

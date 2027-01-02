@@ -7,12 +7,11 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
-import kotlin.math.tanh
 import kotlin.random.Random
 
 /**
- * The bar of a composer as a vessel: the wave fills its lower quarter, hits its walls and comes back, and the walls give
- * way a little. Behind its upper edge sits the face. While Computer works it is under the surface.
+ * The bar of a composer as a vessel: the wave fills its lower quarter, hits its walls and comes back. Behind its
+ * upper edge sits the face. While Computer works it is under the surface.
  *
  * The face is always somewhere: on its seat behind the edge, on its way in or out, or under the surface ([Phase]). It
  * finishes the jump it is in before it turns round, so nothing ever snaps. `src/look/bar.rs` is the same for Linux.
@@ -56,8 +55,6 @@ class WaveBar(private val random: Random = Random.Default) {
     private val clock = WaveClock()
     private val ribbon = Moment()
     private val surface = WaveSurface()
-    private val giveLeft = Springy(0.02, look.springs.quick)
-    private val giveRight = Springy(0.02, look.springs.quick)
     private val caught = Springy(0.02, look.springs.mood)
 
     private val hop = Springy(0.02, look.springs.quick)
@@ -138,7 +135,7 @@ class WaveBar(private val random: Random = Random.Default) {
         if (reduced) {
             surface.calm()
             drops.forEach { it.isThere = false }
-            for (spring in listOf(giveLeft, giveRight, caught, hop, squash)) spring.jump(0.0)
+            for (spring in listOf(caught, hop, squash)) spring.jump(0.0)
             enter(Phase.SEAT)
         }
         settle()
@@ -163,11 +160,9 @@ class WaveBar(private val random: Random = Random.Default) {
         settle()
     }
 
-    /** A step of the work: the crest jumps and throws a swell to both sides. */
+    /** A step of the work. The wave goes on as it was: it says that Computer works, not how often. */
     fun step() {
         if (isReduced) return
-        clock.step()
-        surface.lift(moment().crest, turn.step.width, turn.step.height)
         if (phase == Phase.SEAT) hop.kick(-jump.hop)
         stir()
     }
@@ -363,7 +358,7 @@ class WaveBar(private val random: Random = Random.Default) {
     /** How high the bar is for the wave: a field with many lines is not filled any higher. */
     private val filled get() = min(height, TALLEST)
 
-    private fun moment(): Moment = clock.moment(ribbon, isReduced).apply { lift *= BOX_HEIGHT / filled }
+    private fun moment(): Moment = clock.moment(ribbon, isReduced)
 
     private fun surfaceOf(moment: Moment, x: Double): Double {
         val at = inBox(x)
@@ -422,20 +417,12 @@ class WaveBar(private val random: Random = Random.Default) {
         }
     }
 
-    /** A wall gives way under the wave that stands at it. */
-    private fun pushWalls() {
-        val vessel = turn.vessel
-        fun want(high: Double) = max(vessel.most * tanh(vessel.give * high / vessel.most), vessel.least)
-        giveLeft.go(want(surface.left))
-        giveRight.go(want(surface.right))
-    }
-
     // ---- Time ------------------------------------------------------------------------------------------------------------
 
     private val isMoving
         get() = !isReduced && (
             !clock.isStill || surface.isAwake || phase == Phase.DIVE || phase == Phase.RISE || hop.isMoving ||
-                squash.isMoving || caught.isMoving || giveLeft.isMoving || giveRight.isMoving || drops.any { it.isThere }
+                squash.isMoving || caught.isMoving || drops.any { it.isThere }
         )
 
     /** In so many seconds the next picture is worth drawing: 0 for the next frame, null for none before something happens. */
@@ -465,20 +452,11 @@ class WaveBar(private val random: Random = Random.Default) {
         hop.step(dt)
         squash.step(dt)
         caught.step(dt)
-        giveLeft.step(dt)
-        giveRight.step(dt)
-        if (!isReduced) {
-            surface.step(dt)
-            pushWalls()
-        }
+        if (!isReduced) surface.step(dt)
         settle()
     }
 
     // ---- For a picture ---------------------------------------------------------------------------------------------------
-
-    /** How far each end reaches out. */
-    val left get() = giveLeft.value
-    val right get() = giveRight.value
 
     /** How often the crest has turned round at an end. */
     val beats get() = (moment().time * 1000 / turn.wave.crossingMs).toInt()
@@ -486,10 +464,10 @@ class WaveBar(private val random: Random = Random.Default) {
     /** The surface from wall to wall, as places next to each other. */
     internal inline fun traceSurface(point: (x: Float, y: Float) -> Unit) {
         val moment = moment()
-        val count = ceil((width + left + right) / 3).toInt()
+        val count = ceil(width / 3).toInt()
         for (i in 0..count) {
-            val at = lerp(-left, width + right, i.toDouble() / count)
-            point(at.toFloat(), surfaceOf(moment, at.coerceIn(0.0, width)).coerceIn(0.0, height).toFloat())
+            val at = width * i / count
+            point(at.toFloat(), surfaceOf(moment, at).coerceIn(0.0, height).toFloat())
         }
     }
 

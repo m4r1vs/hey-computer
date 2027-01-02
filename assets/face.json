@@ -41,7 +41,7 @@
     "glanceWaitMs": [1500, 3400], "glanceHoldMs": [700, 1300],
     "glances": [[-0.8, -0.1], [0.8, -0.15], [0.45, -0.6], [-0.2, 1.2], [0.25, 1.2]],
     "ponderMs": [1400, 2600], "ponders": [[0.45, -0.62], [-0.38, -0.66], [0.08, -0.85]],
-    "restAfterMs": 6000, "turnMs": 40000, "shapeMs": 5200, "answerMs": 2400, "puzzledMs": 1400
+    "restAfterMs": 6000, "turnMs": 40000, "shapeMs": 5200, "beatMs": 650, "answerMs": 2400, "puzzledMs": 1400
   },
   "jump": {
     "gravity": 2300, "clear": 46, "beside": 1.05, "deep": 0.64,

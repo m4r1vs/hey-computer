@@ -10,8 +10,6 @@ use super::motion::{bell, lerp};
 pub const BOX: [f64; 2] = [755.0, 140.0];
 /// How close to the ends of the box the crest gets.
 const MARGIN: f64 = 110.0;
-/// A step throws a swell out to both sides for so many seconds.
-const SWELL: f64 = 1.4;
 
 /// The ribbon between drifting and running. Its speed and how much it is stirred
 /// up glide to their targets, so it keeps its place when they change.
@@ -22,7 +20,6 @@ pub struct Clock {
     phase: f64,
     energy: [f64; 2],
     speed: [f64; 2],
-    step: Option<(f64, f64)>,
     pub reduced: bool,
 }
 
@@ -32,9 +29,6 @@ pub struct Moment {
     pub time: f64,
     /// Where the wave is highest and the ribbon widest.
     pub crest: f64,
-    /// How far a step lifts it there.
-    pub lift: f64,
-    pub since: Option<f64>,
     /// 0 when it drifts, 1 when it runs.
     pub energy: f64,
 }
@@ -48,7 +42,6 @@ impl Clock {
             phase: 0.0,
             energy: [0.0; 2],
             speed: [drifting; 2],
-            step: None,
             reduced,
         }
     }
@@ -96,27 +89,13 @@ impl Clock {
         self.head(0.0, 0.0);
     }
 
-    fn lift(&self) -> f64 {
-        let jump = &data::turn().wave.jump;
-        self.step.map_or(0.0, |(at, start)| {
-            jump.kind.step(start, jump.velocity, self.now - at).0
-        })
-    }
-
-    /// The crest jumps from where it is, and a swell runs out to both sides.
-    pub fn step(&mut self) {
-        self.step = Some((self.now, self.lift()));
-    }
-
     fn settled(&self) -> bool {
         self.now - self.since > data::turn().flow.glide * 4.0
     }
 
-    /// Whether it runs, comes to an end of running, or jumps.
+    /// Whether it runs, or comes to an end of running.
     pub fn lively(&self) -> bool {
-        self.energy[1] > 0.0
-            || (self.energy[0] > 0.0 && !self.settled())
-            || self.step.is_some_and(|(at, _)| self.now - at < 3.0)
+        self.energy[1] > 0.0 || (self.energy[0] > 0.0 && !self.settled())
     }
 
     /// Whether it stands.
@@ -132,15 +111,6 @@ impl Clock {
         Moment {
             time,
             crest: MARGIN + (BOX[0] - 2.0 * MARGIN) * crossing,
-            lift: if self.reduced {
-                0.0
-            } else {
-                self.lift() * turn.wave.jump.height
-            },
-            since: self
-                .step
-                .filter(|_| !self.reduced)
-                .map(|(at, _)| self.now - at),
             energy: if self.reduced {
                 self.energy[1]
             } else {
@@ -160,7 +130,7 @@ impl Moment {
     pub fn middle(&self, x: f64) -> f64 {
         let (t, near) = (self.time, self.near(x));
         let wave = 13.0 * (x / 52.0 - 3.4 * t).sin() + 4.0 * (x / 83.0 + 2.1 * t).sin();
-        (0.3 + 0.7 * near) * wave * (1.0 + 0.6 * self.energy) - self.lift * near
+        (0.3 + 0.7 * near) * wave * (1.0 + 0.6 * self.energy)
     }
 
     /// Half the thickness of the ribbon. It turns over as it runs along: `facing`
@@ -168,14 +138,7 @@ impl Moment {
     pub fn half(&self, x: f64) -> f64 {
         let t = self.time;
         let facing = (x / 105.0 - 1.5 * t + 0.5 * (x / 170.0 + 0.8 * t).sin()).cos();
-        let swell = match self.since {
-            Some(since) if since < SWELL => {
-                let front = (x - self.crest).abs() - 420.0 * since;
-                12.0 * bell(front, 46.0) * (1.0 - since / SWELL)
-            }
-            _ => 0.0,
-        };
-        let wide = 8.0 + (20.0 + 14.0 * self.energy) * self.near(x) + swell;
+        let wide = 8.0 + (20.0 + 14.0 * self.energy) * self.near(x);
         0.8 + (wide + 5.0) * (0.1 + 0.9 * facing * facing).sqrt()
     }
 }
@@ -295,10 +258,5 @@ impl Surface {
         let place = (x / GAP).clamp(0.0, last as f64);
         let i = (place as usize).min(last - 1);
         lerp(self.height[i], self.height[i + 1], place - i as f64)
-    }
-
-    /// At the left and at the right wall.
-    pub fn ends(&self) -> [f64; 2] {
-        [self.height[0], self.height[self.height.len() - 1]]
     }
 }

@@ -1,7 +1,6 @@
 //! The bar of a composer as a vessel: the wave fills its lower quarter, hits
-//! its walls and comes back, and the walls give way a little. Behind its upper
-//! edge sits the face. While Computer thinks it is under the surface, until the
-//! first words of the answer.
+//! its walls and comes back. Behind its upper edge sits the face. While Computer
+//! thinks it is under the surface, until the first words of the answer.
 //!
 //! The face is always somewhere: on its seat behind the edge, on its way in or
 //! out, or under the surface ([`Phase`]). It finishes the jump it is in before
@@ -97,33 +96,31 @@ impl Tones {
             bar,
             rest: wave,
             work: wave,
-            body: role("primary-container"),
-            eyes: role("on-primary-container"),
+            body: role("tertiary-container"),
+            eyes: role("on-tertiary-container"),
         }
     }
 
-    /// On `primary-container`, as a field that stands on the desktop.
+    /// On `primary-container`, as a field that stands on the desktop. The face has
+    /// the second color of the wallpaper, so that it does not melt into the bar.
     pub fn colored(role: impl Fn(&str) -> Rgba) -> Self {
         let (bar, primary) = (role("primary-container"), role("primary"));
         Self {
             bar,
             rest: bar.mix(primary, 0.06),
             work: bar.mix(primary, 0.12),
-            body: bar,
-            eyes: role("on-primary-container"),
+            body: role("tertiary-container"),
+            eyes: role("on-tertiary-container"),
         }
     }
 }
 
-/// The outline of the bar: a rounded rectangle whose ends have given way.
+/// The outline of the bar.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Walls {
     pub width: f64,
     pub height: f64,
     pub radius: f64,
-    /// How far each end reaches out.
-    pub left: f64,
-    pub right: f64,
 }
 
 /// The face in a picture of a bar.
@@ -210,9 +207,6 @@ pub struct Bar {
 
     clock: Clock,
     surface: Surface,
-    give: Spring<2>,
-    pushed: [f64; 2],
-    shoved: bool,
     caught: Spring,
     tint: Tween,
     drops: Vec<Drop>,
@@ -253,9 +247,6 @@ impl Bar {
             looks: [None; 3],
             clock: Clock::new(reduced),
             surface: Surface::new(),
-            give: Spring::new([0.0; 2], springs.quick, 0.02),
-            pushed: [0.0; 2],
-            shoved: false,
             caught: Spring::new([0.0], springs.mood, 0.02),
             tint: Tween::new([0.0], standard),
             drops: Vec::new(),
@@ -322,8 +313,6 @@ impl Bar {
         if reduced {
             self.surface.calm();
             self.drops.clear();
-            self.give.jump([0.0; 2]);
-            self.pushed = [0.0; 2];
             self.caught.jump([0.0]);
             self.tint.jump(self.tint.target());
         }
@@ -366,14 +355,9 @@ impl Bar {
         self.liven();
     }
 
-    /// A step of the work: the crest jumps and throws a swell to both sides.
+    /// A step of the work. The wave goes on as it was: it says that Computer works,
+    /// not how often.
     pub fn step(&mut self) {
-        let bump = &data::turn().step;
-        self.clock.step();
-        if !self.reduced {
-            self.surface
-                .lift(self.clock.moment().crest, bump.width, bump.height);
-        }
         if self.phase == Phase::Seat {
             self.hop_up();
         }
@@ -424,11 +408,6 @@ impl Bar {
         self.hop.set_off([above], [bounce], self.reduced);
         self.squash.kick([-2.4], self.reduced);
         self.enter(Phase::Seat);
-    }
-
-    /// How far each wall has given way now. What stands at a wall goes along.
-    pub fn given(&self) -> [f64; 2] {
-        self.give.all()
     }
 
     fn works(&self) -> bool {
@@ -720,13 +699,6 @@ impl Bar {
         self.shape.height.min(TALLEST)
     }
 
-    /// The ribbon at this moment, whose lift is measured in pixels of the bar.
-    fn moment(&self) -> Moment {
-        let mut moment = self.clock.moment();
-        moment.lift *= BOX[1] / self.filled();
-        moment
-    }
-
     fn surface_of(&self, moment: &Moment, x: f64) -> f64 {
         let turn = data::turn();
         let filled = self.filled();
@@ -748,7 +720,7 @@ impl Bar {
 
     /// Where the surface of the wave is at a place of the bar.
     pub fn surface_at(&self, x: f64) -> f64 {
-        self.surface_of(&self.moment(), x.clamp(0.0, self.shape.width))
+        self.surface_of(&self.clock.moment(), x.clamp(0.0, self.shape.width))
     }
 
     fn splash(&mut self, x: f64, look: &data::Splash) {
@@ -798,27 +770,10 @@ impl Bar {
         hits
     }
 
-    /// A wall gives way under the wave that stands at it.
-    fn push_walls(&mut self) {
-        let look = &data::turn().vessel;
-        let want = self
-            .surface
-            .ends()
-            .map(|high| (look.most * (look.give * high / look.most).tanh()).max(look.least));
-        let apart = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs().max((a[1] - b[1]).abs());
-        // A spring that is told its goal again stays awake
-        if apart(want, self.pushed) > 0.02 || (!self.surface.awake && self.pushed != want) {
-            self.pushed = want;
-            self.give.go(want, self.reduced);
-        }
-        self.shoved = apart(want, self.give.all()) > 0.4;
-    }
-
     // ---- Time ----------------------------------------------------------------
 
     fn hurries(&self) -> bool {
         !self.drops.is_empty()
-            || self.shoved
             || self.caught.moving()
             || matches!(self.phase, Phase::Dive | Phase::Rise)
             || (self.phase == Phase::Under && !self.dives())
@@ -827,7 +782,7 @@ impl Bar {
     }
 
     fn lively(&self) -> bool {
-        self.clock.lively() || self.surface.awake || self.give.moving() || self.tint.moving()
+        self.clock.lively() || self.surface.awake || self.tint.moving()
     }
 
     fn next_due(&self) -> Option<f64> {
@@ -888,8 +843,7 @@ impl Bar {
         for spring in [&mut self.hop, &mut self.squash, &mut self.caught] {
             spring.step(dt);
         }
-        // The walls and the color go with the wave, which keeps its own pace
-        self.give.step(dt / SPEED);
+        // The color goes with the wave, which keeps its own pace
         self.tint.step(dt / SPEED);
         self.face.step(dt);
         if !self.reduced {
@@ -897,7 +851,6 @@ impl Bar {
             for [x, radius] in hits {
                 self.surface.lift(self.in_box(x), 8.0, -0.9 * radius);
             }
-            self.push_walls();
         }
         self.settle();
     }
@@ -913,13 +866,10 @@ impl Bar {
             radius,
             ..
         } = self.shape;
-        let [left, right] = self.give.all();
         let walls = Walls {
             width,
             height,
             radius: radius.min(height / 2.0).min(width / 2.0),
-            left,
-            right,
         };
         let mut worked = self.tint.now();
         if self.works() {
@@ -986,17 +936,14 @@ impl Bar {
     fn wave(&self) -> Path {
         // Close enough to each other for a smooth outline
         const GAP: f64 = 3.0;
-        let moment = self.moment();
+        let moment = self.clock.moment();
         let Shape { width, height, .. } = self.shape;
-        let [left, right] = self.give.all();
-        let (from, to) = (-left, width + right);
-        let count = ((to - from) / GAP).ceil() as usize;
+        let count = (width / GAP).ceil() as usize;
         let surface = (0..=count).map(|i| {
-            let x = lerp(from, to, i as f64 / count as f64);
-            let y = self.surface_of(&moment, x.clamp(0.0, width));
-            [x, y.clamp(0.0, height)]
+            let x = width * i as f64 / count as f64;
+            [x, self.surface_of(&moment, x).clamp(0.0, height)]
         });
-        Path::polygon(surface.chain([[to, height], [from, height]]))
+        Path::polygon(surface.chain([[width, height], [0.0, height]]))
     }
 }
 

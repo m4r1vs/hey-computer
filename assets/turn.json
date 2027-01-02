@@ -1,13 +1,11 @@
 {
   "wave": {
     "startMs": 900,
-    "crossingMs": 2600,
-    "jump": { "height": 16, "velocity": 9, "damping": 0.2, "stiffness": 400 }
+    "crossingMs": 2600
   },
   "flow": { "running": 0.95, "drifting": 0.05, "glide": 0.9, "stillAfterMs": 6000 },
   "vessel": {
-    "level": 0.74, "speed": 420, "pull": 5, "damping": 1.15, "stopped": 5,
-    "give": 1.6, "most": 6, "least": -1.5
+    "level": 0.74, "speed": 420, "pull": 5, "damping": 1.15, "stopped": 5
   },
   "splash": {
     "in": { "lifts": [[0, 30, -13], [-62, 22, 7], [62, 22, 7]], "push": [44, -120], "drops": 8, "power": 1 },
@@ -15,7 +13,6 @@
     "out": { "lifts": [[0, 26, 9], [-50, 20, -5], [50, 20, -5]], "push": [0, 0], "drops": 9, "power": 1.25 },
     "catch": { "height": 9, "width": 30 }
   },
-  "step": { "height": 7, "width": 38 },
   "tones": { "workMs": 300, "restMs": 700 },
   "needsYou": {
     "light": {
