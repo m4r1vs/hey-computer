@@ -36,6 +36,8 @@ Responsive Centered Reading-Column ClampBin (max-width: 760px)
 mod clamp_imp {
     use super::*;
 
+    type OnHeight = Rc<dyn Fn(i32)>;
+
     #[derive(Default)]
     pub struct ClampBin {
         pub(super) max_width: Cell<i32>,
@@ -47,6 +49,8 @@ mod clamp_imp {
         pub(super) leaves: Cell<bool>,
         /// From where it slides.
         pub(super) from: Cell<f64>,
+        pub(super) height: Cell<i32>,
+        pub(super) on_height: RefCell<Option<OnHeight>>,
     }
 
     #[glib::object_subclass]
@@ -92,10 +96,22 @@ mod clamp_imp {
             }
         }
 
+        /// What is beside the content is no part of it, so that the pointer gets to
+        /// what lies behind.
+        fn contains(&self, _: f64, _: f64) -> bool {
+            false
+        }
+
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             let Some(child) = self.child.borrow().clone() else {
                 return;
             };
+            if self.height.replace(height) != height
+                && let Some(then) = self.on_height.borrow().clone()
+            {
+                // Nothing may ask for another size in the middle of this
+                glib::idle_add_local_once(move || then(height));
+            }
             let max_w = self.max_width.get().max(120);
             let cw = width.min(max_w).max(0);
             let x = ((width - cw) / 2).max(0);
@@ -185,6 +201,11 @@ impl ClampBin {
         bin.imp().max_width.set(max_width);
         bin.set_hexpand(true);
         bin
+    }
+
+    /// Tells how high it is, whenever that changes.
+    pub fn connect_height(&self, then: impl Fn(i32) + 'static) {
+        self.imp().on_height.replace(Some(Rc::new(then)));
     }
 
     pub fn set_child(&self, child: Option<&impl IsA<gtk4::Widget>>) {
@@ -937,8 +958,8 @@ fn build_clock(since_ms: i64) -> gtk4::Label {
     clock
 }
 
-/// More than four lines of a question are set smaller.
-const LONG_QUESTION: usize = 130;
+/// A question of more letters is set smaller.
+const LONG_QUESTION: usize = 110;
 
 pub fn question_classes(class: &'static str, question: &str) -> Vec<&'static str> {
     let is_long = question.chars().count() > LONG_QUESTION;

@@ -575,9 +575,8 @@ window.hc-window {
   font-size: 12px;
 }
 
-/* What scrolls out goes below the pill and the composer, and ends softly */
+/* What scrolls out goes below the pill, and ends softly */
 .hc-fade-top { min-height: 96px; background: linear-gradient(to bottom, var(--surface) 30%, alpha(var(--surface), 0)); }
-.hc-fade-bottom { min-height: 60px; background: linear-gradient(to top, var(--surface) 40%, alpha(var(--surface), 0)); }
 
 .hc-remarkable-btn {
   padding: 3px 12px;
@@ -742,7 +741,8 @@ window.hc-window {
 .hc-card-avatar.hc-ans-maybe { background: var(--primary-container); color: var(--on-primary-container); }
 
 /* ---- The composer ---- */
-.hc-composer-wrap { padding: 0 24px 24px 24px; }
+/* Around it the pointer gets to the text behind */
+.hc-composer-wrap { margin: 0 24px 24px 24px; }
 /* As high above the window as the one of Android, 6 dp */
 .hc-composer > wavebar {
   border-radius: 40px;

@@ -1262,33 +1262,29 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
     pages.add_named(&list_page.root, Some(ViewMode::List.page()));
 
     let composer_clamp = ClampBin::new(760);
+    composer_clamp.set_valign(gtk4::Align::End);
     composer_clamp.set_child(Some(&composer.root));
 
-    let root_box = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Vertical)
-        .spacing(0)
-        .hexpand(true)
-        .vexpand(true)
-        .css_classes(["hc-root"])
-        .build();
-    let faded = gtk4::Overlay::builder().child(&pages).build();
-    for (class, side) in [
-        ("hc-fade-top", gtk4::Align::Start),
-        ("hc-fade-bottom", gtk4::Align::End),
-    ] {
-        faded.add_overlay(
-            &gtk4::Box::builder()
-                .valign(side)
-                .can_target(false)
-                .css_classes([class])
-                .build(),
-        );
+    // The text goes on behind the composer, and its end can be scrolled clear of it
+    {
+        let column = column_clamp.downgrade();
+        composer_clamp.connect_height(move |height| {
+            if let Some(column) = column.upgrade() {
+                column.set_margin_bottom(height);
+            }
+        });
     }
-    root_box.append(&faded);
-    root_box.append(&composer_clamp);
 
     let root_overlay = gtk4::Overlay::new();
-    root_overlay.set_child(Some(&root_box));
+    root_overlay.set_child(Some(&pages));
+    root_overlay.add_overlay(
+        &gtk4::Box::builder()
+            .valign(gtk4::Align::Start)
+            .can_target(false)
+            .css_classes(["hc-fade-top"])
+            .build(),
+    );
+    root_overlay.add_overlay(&composer_clamp);
     root_overlay.add_overlay(&pill.root);
     root_overlay.add_overlay(&tools.root);
     root_overlay.add_overlay(&find_pill.root);
@@ -1451,6 +1447,12 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
     if state.cli.history || state.cli.recall.is_some() {
         controller.show_history(state.cli.recall.as_deref());
     }
+
+    // Before the first layout, or the place at the end would be out of reach
+    let (_, room, ..) = controller
+        .composer_clamp
+        .measure(gtk4::Orientation::Vertical, -1);
+    controller.column_clamp.set_margin_bottom(room);
 
     // Restore saved scroll offset after layout settles.
     if state.initial_scroll_y > 0.0 {
