@@ -87,11 +87,6 @@ enum AssetResolver {
         return nil
     }
 
-    /// What the turns of every app share.
-    static func turnLook(bootAssetsDir: String?) -> Data? {
-        resolveAsset(relativePath: "turn.json", bootAssetsDir: bootAssetsDir).flatMap { try? Data(contentsOf: $0) }
-    }
-
     /// How code looks in a card.
     static func codeColors(bootAssetsDir: String?) -> CodeColors {
         resolveAsset(relativePath: "code.json", bootAssetsDir: bootAssetsDir)

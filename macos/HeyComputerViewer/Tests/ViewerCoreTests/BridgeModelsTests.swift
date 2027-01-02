@@ -229,6 +229,7 @@ final class BridgeModelsTests: XCTestCase {
           },
           "remarkableAvailable": true,
           "remarkableDir": "/Reading/Morning Brief",
+          "hasSounds": true,
           "assetsDir": "/opt/hey-computer/assets",
           "resumeState": {
             "view_mode": "thread",

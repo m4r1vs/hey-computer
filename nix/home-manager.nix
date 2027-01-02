@@ -2134,8 +2134,8 @@ in {
         type = types.bool;
         default = true;
         description = ''
-          The two short sounds of the overlay, when it listens and when a
-          spoken request was sent. They need none of the other options here.
+          The two short sounds on Linux and the Mac, when Computer listens and
+          when a spoken request was sent. They need none of the other options here.
         '';
       };
 

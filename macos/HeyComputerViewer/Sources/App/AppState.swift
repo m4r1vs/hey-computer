@@ -143,6 +143,8 @@ public struct ToastItem: Identifiable, Equatable, Sendable {
 public struct BootFlags: Equatable, Sendable {
     public var remarkableAvailable: Bool
     public var remarkableDir: String
+    /// `sounds` of `[present.speak]`. Silent until that is known.
+    public var hasSounds: Bool
     public var assetsDir: String?
     public var dropCap: Bool
     public var showTurnInfo: Bool
@@ -150,12 +152,14 @@ public struct BootFlags: Equatable, Sendable {
     public init(
         remarkableAvailable: Bool = false,
         remarkableDir: String = "/Reading/Morning Brief",
+        hasSounds: Bool = false,
         assetsDir: String? = nil,
         dropCap: Bool = false,
         showTurnInfo: Bool = false
     ) {
         self.remarkableAvailable = remarkableAvailable
         self.remarkableDir = remarkableDir
+        self.hasSounds = hasSounds
         self.assetsDir = assetsDir
         self.dropCap = dropCap
         self.showTurnInfo = showTurnInfo
@@ -258,6 +262,8 @@ public final class AppState {
     }
     /// See `ConversationState.isAwaitingAnswer`.
     public internal(set) var isAwaitingAnswer: Bool = false
+    /// See `ConversationState.isAnswering`.
+    var isAnswering = false
     /// Counts the steps of all turns.
     public private(set) var stepCount: Int = 0
     private var lastStep: String?
@@ -330,7 +336,7 @@ public final class AppState {
     }
 
     private func syncLook() {
-        conversation.setLook(pageLook, accent: themeManager.accent, needsYou: themeManager.needsYou)
+        conversation.setLook(pageLook, accent: themeManager.accent)
         conversation.thinkingLabels = profileThinkingLabels
         conversation.showsInfo = bootFlags.showTurnInfo
         conversation.keepsDropCaps = keepsDropCaps
@@ -375,6 +381,7 @@ public final class AppState {
         bootFlags = BootFlags(
             remarkableAvailable: payload.remarkableAvailable,
             remarkableDir: payload.remarkableDir,
+            hasSounds: payload.hasSounds,
             assetsDir: payload.assetsDir,
             dropCap: bootFlags.dropCap,
             showTurnInfo: bootFlags.showTurnInfo
@@ -384,23 +391,19 @@ public final class AppState {
 
     public func setWindowVisible(_ visible: Bool) {
         isWindowVisible = visible
-        if visible {
-            startStatusPolling()
-            Task { await refreshStatus() }
-        } else {
-            statusPollingTask?.cancel()
-            statusPollingTask = nil
-        }
+        if visible { Task { await refreshStatus() } }
     }
 
-    private func startStatusPolling() {
+    /// For as long as the app runs.
+    func startStatusPolling() {
         guard statusPollingTask == nil else { return }
         statusPollingTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 // Nothing says when a conversation was read on another device, or what runs beside the open one.
-                let isListed = self?.showsList == true || self?.switcherVisible == true
-                try? await Task.sleep(for: .seconds(3))
-                guard !Task.isCancelled, let self, self.isWindowVisible else { break }
+                let isListed = self?.isWindowVisible == true && (self?.showsList == true || self?.switcherVisible == true)
+                // The face in the menu bar shows what goes on too.
+                try? await Task.sleep(for: .seconds(self?.isWindowVisible == true ? 3 : 5), tolerance: .seconds(1))
+                guard !Task.isCancelled, let self else { break }
                 await self.refreshStatus()
                 if isListed { await self.loadHistory(quietly: true) }
             }
@@ -748,6 +751,15 @@ public final class AppState {
         return id?.uint64Value.map(String.init) ?? id?.stringValue
     }
 
+    var hasSomethingToSend: Bool {
+        !composerText.allSatisfy(\.isWhitespace) || !attachments.isEmpty || askContext?.defaultPrompt != nil
+    }
+
+    /// The one button offers to dictate: there is nothing to send and nothing to stop.
+    var canListen: Bool {
+        voice != nil && (isAwaitingAnswer && attachments.isEmpty ? composerText.allSatisfy(\.isWhitespace) : !isStreaming && !hasSomethingToSend)
+    }
+
     /// What Return does in the composer, and its one button. With `nudge`, Computer leaves what it does.
     public func submit(nudge: Bool = false) async {
         await voice?.finishDictation(into: self)
@@ -791,17 +803,19 @@ public final class AppState {
         }
     }
 
-    public func sendPrompt(interrupt: Bool = false) async {
-        guard !isCardStarting else { return }
-        var trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// `spoken` goes instead of what is typed, which stays, and takes the rest along.
+    func sendPrompt(interrupt: Bool = false, spoken: String? = nil) async {
+        guard !isCardStarting || spoken != nil else { return }
+        let text = spoken ?? composerText
+        var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { trimmed = askContext?.defaultPrompt ?? "" }
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
 
-        var draft = Draft(text: composerText, attachments: attachments, hint: composerHint, context: askContext)
+        var draft = Draft(text: text, attachments: attachments, hint: composerHint, context: askContext, isSpoken: spoken != nil)
         let message = withCardChanges(trimmed, &draft)
         let number = open(composerTarget)
 
-        composerText = ""
+        if spoken == nil { composerText = "" }
         attachments = []
         composerHint = nil
         askContext = nil

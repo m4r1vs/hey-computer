@@ -132,7 +132,7 @@ final class BridgeProcessTests: XCTestCase {
                 }});
             });
         } elsif ($type eq "boot") {
-            $reply->({profileThinkingLabels => {}, remarkableAvailable => JSON::PP::false, remarkableDir => "/"});
+            $reply->({profileThinkingLabels => {}, remarkableAvailable => JSON::PP::false, remarkableDir => "/", hasSounds => JSON::PP::false});
         } else { $reply->({}) }
     }
     my $input = IO::Select->new(\*STDIN);

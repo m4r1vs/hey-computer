@@ -13,8 +13,8 @@ public struct HoldEvent: Equatable, Sendable {
         case level(Double)
         /// `final` will not change any more, `live` may.
         case words(final: String, live: String)
-        /// The key is up. `voiceMs` is not known here: Apple's recogniser does not tell it.
-        case up(HoldVerdict, heldMs: Int, voiceMs: Int?)
+        /// The key is up.
+        case up(HoldVerdict)
         /// After speech. Empty if nothing was understood.
         case text(String)
         case cancelled
@@ -39,7 +39,7 @@ public enum HoldVerdict: String, Sendable {
 }
 
 public enum HoldFailure: String, Sendable {
-    case microphone, transcription, busy
+    case microphone, transcription
 }
 
 /// The newest hold, for whatever shows it.
@@ -84,14 +84,14 @@ public final class HoldState {
         case .open: phase = .open
         case .level(let now): level = now
         case .words(let final, let live): (self.final, self.live) = (final, live)
-        case .up(let verdict, _, _): (phase, level) = (verdict == .tap ? .tap : .speech, 0)
+        case .up(let verdict): (phase, level) = (verdict == .tap ? .tap : .speech, 0)
         case .text(let text): phase = .text(text)
         case .cancelled: (phase, level) = (.cancelled, 0)
         case .failed(let reason): (phase, level) = (.failed(reason), 0)
         }
     }
 
-    static func join(_ parts: String...) -> String {
+    nonisolated public static func join(_ parts: String...) -> String {
         parts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: " ")
     }
 }

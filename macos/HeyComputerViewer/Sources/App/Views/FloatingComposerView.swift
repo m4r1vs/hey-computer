@@ -3,8 +3,10 @@ import Darwin
 import SwiftUI
 import ViewerCards
 import ViewerConversation
+import ViewerLook
 import UniformTypeIdentifiers
 import ViewerShared
+import ViewerVoice
 
 // MARK: - Private 0600 Temp Image Helper
 
@@ -66,6 +68,8 @@ private final class ComposerNSTextView: NSTextView {
     var onNudge: (() -> Void)?
     var onAttachItems: (([ComposerAttachment]) -> Void)?
     var onHeightChange: ((CGFloat) -> Void)?
+    /// In the coordinates of the window.
+    var onCaret: ((CGPoint) -> Void)?
 
     override func keyDown(with event: NSEvent) {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -158,9 +162,22 @@ private final class ComposerNSTextView: NSTextView {
     /// Asked for the large line only, whatever the size is now: else it could go to and fro between both.
     private var wraps: Bool {
         guard let textContainer, textContainer.size.width > 0 else { return false }
-        if string.contains(where: \.isNewline) || string.utf16.count > 500 { return true }
-        let width = (string as NSString).size(withAttributes: [.font: Self.lineFont]).width
-        return width > textContainer.size.width - 2 * textContainer.lineFragmentPadding
+        return Self.wraps(string, in: textContainer.size.width - 2 * textContainer.lineFragmentPadding)
+    }
+
+    private static func wraps(_ text: String, in room: CGFloat) -> Bool {
+        text.contains(where: \.isNewline) || text.utf16.count > 500
+            || (text as NSString).size(withAttributes: [.font: lineFont]).width > room
+    }
+
+    /// The same for words that are not in the field yet.
+    static func font(for text: String, in room: CGFloat) -> NSFont { wraps(text, in: room) ? wrappedFont : lineFont }
+
+    override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
+        super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
+        guard let window, let onCaret else { return }
+        let caret = window.convertFromScreen(firstRect(forCharacterRange: selectedRange(), actualRange: nil))
+        onCaret(CGPoint(x: caret.minX, y: caret.midY))
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -191,6 +208,7 @@ private struct ComposerTextView: NSViewRepresentable {
     let onSend: () -> Void
     let onNudge: () -> Void
     let onAttachItems: ([ComposerAttachment]) -> Void
+    let onCaret: (CGPoint) -> Void
 
     private static let minHeight: CGFloat = 26
     private static let maxHeight: CGFloat = 160
@@ -243,6 +261,7 @@ private struct ComposerTextView: NSViewRepresentable {
         textView.onSend = onSend
         textView.onNudge = onNudge
         textView.onAttachItems = onAttachItems
+        textView.onCaret = onCaret
         textView.textColor = .labelColor
         // SwiftUI gives these to its own fields.
         textView.insertionPointColor = NSColor(accent)
@@ -347,23 +366,123 @@ private struct AsDrawn: ButtonStyle {
 
 // MARK: - FloatingComposerView
 
-public struct FloatingComposerView: View {
+/// What is heard while the key is down, until it is sent. It lies in the place of what is typed.
+@MainActor
+struct Heard {
+    /// Of both parts, `live` may still change.
+    var final = "", live = ""
+    /// The key is up.
+    var isOver = false
+    /// It is no voice, but what went wrong.
+    var isWord = false
+
+    /// That of the field, without its margins.
+    private static let room: CGFloat = 719
+    static let lines = 8
+
+    var text: String { HoldState.join(final, live) }
+    var font: NSFont { ComposerNSTextView.font(for: text, in: Self.room) }
+
+    var size: CGSize {
+        guard !text.isEmpty else { return .zero }
+        let all = (text as NSString).boundingRect(
+            with: CGSize(width: Self.room, height: .infinity), options: .usesLineFragmentOrigin, attributes: [.font: font]
+        ).size
+        return CGSize(width: all.width.rounded(.up), height: min(all.height, CGFloat(Self.lines) * NSLayoutManager().defaultLineHeight(for: font)))
+    }
+
+    func colored(isDark: Bool) -> Text {
+        let ink = isDark ? Color.white : .black
+        let final = Text(final).foregroundStyle(ink.opacity(0.87)), live = Text(live).foregroundStyle(ink.opacity(isDark ? 0.6 : 0.52))
+        return self.live.isEmpty ? final : self.final.isEmpty ? live : Text("\(final) \(live)")
+    }
+}
+
+/// The glass of the composer, which comes out of the menu bar as a drop and goes back there.
+private struct ComposerGlass: ViewModifier {
+    let way: Way
+    let border: Color, borderWidth: CGFloat
+    let isDark: Bool
+
+    func body(content: Content) -> some View {
+        let shape = way.shape
+        content
+            // The system's glass is a light gray on a dark page, and a dark tint only makes it grayer.
+            .background(.black.opacity(isDark ? 0.3 : 0), in: shape)
+            .glassEffect(.regular.interactive(), in: shape)
+            .overlay { shape.stroke(border, lineWidth: borderWidth).allowsHitTesting(false) }
+            .background(alignment: .topLeading) {
+                if let root = way.rootShape { Color.clear.glassEffect(.regular, in: root) }
+            }
+    }
+}
+
+/// Keeps to an edge of the glass while that grows.
+private struct KeepsToEdge: ViewModifier {
+    let way: Way
+    let isLeft: Bool
+
+    func body(content: Content) -> some View {
+        let (offset, scale) = way.place(atLeft: isLeft)
+        content.scaleEffect(scale, anchor: isLeft ? .leading : .trailing).offset(offset).opacity(scale > 0 ? 1 : 0)
+    }
+}
+
+private struct WordsOnTheirWay: ViewModifier {
+    let way: Way
+    let font: Double
+
+    func body(content: Content) -> some View {
+        let way = way.snapshot, font = font
+        content.clipShape(Line(width: way.roomForWords(font: font))).visualEffect { view, space in
+            let (offset, scale) = way.placeOfWords(space.frame(in: .named(FloatingComposerView.space)), font: font)
+            return view.scaleEffect(scale, anchor: .topLeading).offset(offset)
+        }
+    }
+
+    private struct Line: Shape {
+        let width: Double?
+
+        func path(in rect: CGRect) -> Path {
+            var rect = rect.insetBy(dx: 0, dy: -4)
+            if let width { rect.size.width = width }
+            return Path(rect)
+        }
+    }
+}
+
+/// What the face and the wave know of the conversation.
+struct ComposerMoment: Equatable {
+    var page = 0
+    var isHeard = false, isVain = false, isAsked = false, isWorking = false, isAnswering = false, hasText = false
+
+    func state(_ ended: WaveBar.State) -> WaveBar.State {
+        isVain ? .stopped : isHeard ? .listening : isAsked ? .question : isWorking ? isAnswering ? .answering : .thinking : hasText ? .typing : ended
+    }
+
+    /// How the last turn ended, until something else is done. What was over before the page came is no news.
+    func ended(_ ended: WaveBar.State, after old: Self, hasStopped: Bool) -> WaveBar.State {
+        if page != old.page || isWorking || hasText { return .rest }
+        return old.isWorking && !isAsked ? hasStopped ? .stopped : .answer : ended
+    }
+}
+
+struct FloatingComposerView: View {
     @Bindable var appState: AppState
+    /// Of the face that sits on it, which the owner puts behind everything else.
+    let stage: ComposerStage
+    /// Words that come in, in the place of what is typed.
+    var heard: Heard?
     let onHeightChanged: (ComposerHeight) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var editorHeight: CGFloat = 28
     @State private var isDropTargeted: Bool = false
+    /// What is left of a turn that has ended here.
+    @State private var ended = WaveBar.State.rest
 
     private static let spacing: CGFloat = 8
-
-    init(
-        appState: AppState,
-        onHeightChanged: @escaping (ComposerHeight) -> Void
-    ) {
-        self.appState = appState
-        self.onHeightChanged = onHeightChanged
-    }
+    static let space = "composer"
 
     private var isDark: Bool {
         colorScheme == .dark
@@ -375,35 +494,40 @@ public struct FloatingComposerView: View {
 
     private var hasText: Bool { !appState.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
-    private var hasSomethingToSend: Bool {
-        hasText || !appState.attachments.isEmpty || appState.askContext?.defaultPrompt != nil
-    }
-
     /// What the one button does now.
     private var action: ComposerAction {
         if isDictating { return .stopDictating }
-        let canDictate = !hasSomethingToSend && appState.voice != nil
+        if let heard { return heard.isOver ? .send : .dictate }
+        if appState.canListen { return .dictate }
         // To stop is in the menu then. A question is answered by voice as well.
-        if appState.isAwaitingAnswer, appState.attachments.isEmpty {
-            return hasText ? .answer : canDictate ? .dictate : .send
-        }
-        guard appState.isStreaming else { return canDictate ? .dictate : .send }
-        return hasSomethingToSend ? .queue : .stop
+        if appState.isAwaitingAnswer, appState.attachments.isEmpty { return hasText ? .answer : .send }
+        guard appState.isStreaming else { return .send }
+        return appState.hasSomethingToSend ? .queue : .stop
     }
 
     private var isDictating: Bool { appState.voice?.isDictating(into: appState) == true }
 
-    private var canAct: Bool { [.stop, .dictate, .stopDictating].contains(action) || !appState.isCardStarting && hasSomethingToSend }
+    private var canAct: Bool { heard == nil && [.stop, .dictate, .stopDictating].contains(action) || !appState.isCardStarting && appState.hasSomethingToSend && heard == nil }
 
     private var placeholderText: String {
         if isDictating { return appState.copy.composer.listening }
+        if let heard { return heard.isOver ? appState.copy.composer.writingDown : appState.copy.composer.listening }
         if appState.isAwaitingAnswer { return appState.copy.turn.answerHint }
         if appState.isStreaming { return appState.copy.ask.queuePlaceholder }
         return appState.askContext?.placeholder ?? appState.copy.ask.placeholder
     }
 
-    public var body: some View {
-        GlassEffectContainer(spacing: 12) {
+    private var moment: ComposerMoment {
+        ComposerMoment(
+            page: appState.page.number, isHeard: isDictating || heard?.isOver == false,
+            isVain: heard?.isWord == true, isAsked: appState.isAwaitingAnswer,
+            isWorking: appState.isWorking, isAnswering: appState.isAnswering, hasText: !appState.composerText.isEmpty || heard?.isOver == true
+        )
+    }
+
+    var body: some View {
+        // So near the drop melts into what it hangs on to.
+        GlassEffectContainer(spacing: stage.way.part < 1 ? 30 : 12) {
             VStack(alignment: .leading, spacing: Self.spacing) {
                 // Optional hint banner (e.g. from Day Plan widget "Iterate in Chat")
                 if let hint = appState.composerHint, !hint.isEmpty {
@@ -451,13 +575,14 @@ public struct FloatingComposerView: View {
 
                 // Multiline editor with placeholder
                 ZStack(alignment: .topLeading) {
-                    if appState.composerText.isEmpty {
+                    if heard.map(\.text.isEmpty) ?? appState.composerText.isEmpty {
                         Text(placeholderText)
                             .font(Font(ComposerNSTextView.lineFont))
                             .foregroundStyle(.quiet)
                             .padding(.leading, 3)
                             .padding(.top, 4)
                             .allowsHitTesting(false)
+                            .modifier(KeepsToEdge(way: stage.way, isLeft: true))
                     }
 
                     ComposerTextView(
@@ -469,9 +594,24 @@ public struct FloatingComposerView: View {
                         onNudge: { Task { await appState.submit(nudge: appState.isStreaming) } },
                         onAttachItems: { newItems in
                             appendAttachments(newItems)
-                        }
+                        },
+                        onCaret: { stage.look(atCaret: $0) }
                     )
-                    .frame(height: editorHeight)
+                    .frame(height: heard == nil ? editorHeight : 28)
+                    .opacity(heard == nil ? 1 : 0)
+                    .modifier(KeepsToEdge(way: stage.way, isLeft: true))
+
+                    if let heard, !heard.text.isEmpty {
+                        heard.colored(isDark: isDark)
+                            .font(Font(heard.font))
+                            .lineLimit(Heard.lines)
+                            .truncationMode(.head)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .modifier(WordsOnTheirWay(way: stage.way, font: heard.font.pointSize))
+                            .padding(.leading, 2)
+                            .padding(.vertical, 3)
+                            .allowsHitTesting(false)
+                    }
                 }
 
                 // Compact bottom controls row
@@ -489,26 +629,22 @@ public struct FloatingComposerView: View {
                     .buttonStyle(.plain)
                     .help(appState.copy.composer.attach)
                     .accessibilityLabel(appState.copy.composer.attach)
+                    .modifier(KeepsToEdge(way: stage.way, isLeft: true))
 
                     Spacer(minLength: 8)
 
-                    button
+                    button.modifier(KeepsToEdge(way: stage.way, isLeft: false))
                 }
             }
             .padding(.horizontal, 16)
             .padding(.top, 12)
             .padding(.bottom, 10)
             .frame(maxWidth: ConversationView.maxComposerWidth)
-            // The system's glass is a light gray on a dark page, and a dark tint only makes it grayer.
-            .background(.black.opacity(isDark ? 0.3 : 0), in: .rect(cornerRadius: 24))
-            .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 24))
-            .overlay(
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .stroke(
-                        isDropTargeted ? accentColor : FlexokiPalette.subtleBorder(isDark: isDark),
-                        lineWidth: isDropTargeted ? 2 : 1
-                    )
-            )
+            .coordinateSpace(.named(Self.space))
+            .modifier(ComposerGlass(
+                way: stage.way, border: isDropTargeted ? accentColor : FlexokiPalette.subtleBorder(isDark: isDark),
+                borderWidth: isDropTargeted ? 2 : 1, isDark: isDark
+            ))
             .shadow(
                 color: .black.opacity(isDark ? 0.34 : 0.10),
                 radius: 20,
@@ -526,6 +662,16 @@ public struct FloatingComposerView: View {
                 Color.clear.onChange(of: height, initial: true) { onHeightChanged(height) }
             }
         }
+        .background { ComposerWave(stage).padding(1) }
+        .overlay { ComposerFront(stage).allowsHitTesting(false) }
+        .givesWay(to: stage)
+        .onChange(of: moment, initial: true) { old, now in
+            ended = now.ended(ended, after: old, hasStopped: appState.conversation.hasStopped)
+            stage.show(now.state(ended))
+        }
+        .onChange(of: heard.map { Way.inDrop($0.size, font: $0.font.pointSize) } ?? .zero) { stage.hold($1) }
+        .onChange(of: appState.stepCount) { stage.step() }
+        .onAppear { stage.level = { appState.voice?.level(into: appState) ?? 0 } }
     }
 
     // MARK: - Subviews

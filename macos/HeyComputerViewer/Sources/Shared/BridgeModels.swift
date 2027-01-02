@@ -827,18 +827,14 @@ public struct WallpaperPalette: Codable, Equatable, Sendable {
     public var primaryRgb: String
     public var secondaryRgb: String
     public var onPrimaryHex: String
-    /// The color of what waits for the reader, if the palette has one of its own for that.
-    public var needsYouRgb: String?
 
     public init(
         primaryHex: String,
         secondaryHex: String,
         primaryRgb: String,
         secondaryRgb: String,
-        onPrimaryHex: String,
-        needsYouRgb: String? = nil
+        onPrimaryHex: String
     ) {
-        self.needsYouRgb = needsYouRgb
         self.primaryHex = primaryHex
         self.secondaryHex = secondaryHex
         self.primaryRgb = primaryRgb
@@ -852,7 +848,6 @@ public struct WallpaperPalette: Codable, Equatable, Sendable {
         self.secondaryHex = try c.decodeFlex(String.self, "secondaryHex", "secondary_hex")
         self.primaryRgb = try c.decodeFlex(String.self, "primaryRgb", "primary_rgb")
         self.secondaryRgb = try c.decodeFlex(String.self, "secondaryRgb", "secondary_rgb")
-        self.needsYouRgb = try c.decodeFlexIfPresent(String.self, "needsYouRgb", "needs_you_rgb")
         // `~/.theme/palette.json` names only the two colors, so the text color is worked out here.
         self.onPrimaryHex = try c.decodeFlexIfPresent(String.self, "onPrimaryHex", "on_primary_hex")
             ?? Self.onPrimaryHex(forRgb: primaryRgb)
@@ -895,6 +890,7 @@ public struct BootPayload: Decodable, Equatable, Sendable {
     public var profileThinkingLabels: [String: String]
     public var remarkableAvailable: Bool
     public var remarkableDir: String
+    public var hasSounds: Bool
     public var assetsDir: String?
     public var resumeState: ViewerResumeState?
     public var history: ViewerHistoryFeed?

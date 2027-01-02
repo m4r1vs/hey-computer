@@ -86,18 +86,4 @@ struct ReaderTests {
         for await part in buffers { seconds += part }
         #expect(seconds > 0.8 && seconds < 5)
     }
-
-    @Test func theSoundsHaveOneSwitch() throws {
-        let name = "hc-voice-\(UUID().uuidString)"
-        let settings = try #require(UserDefaults(suiteName: name))
-        defer { settings.removePersistentDomain(forName: name) }
-        let sounds = Sounds(settings: settings) { _ in nil }
-        #expect(sounds.isOn)
-        sounds.isOn = false
-        #expect(!Sounds(settings: settings) { _ in nil }.isOn)
-        #expect(Sounds.Name.allCases.map(\.path) == ["sounds/listen.wav", "sounds/sent.wav"])
-        // No file, no sound, no crash.
-        sounds.isOn = true
-        sounds.play(.sent)
-    }
 }

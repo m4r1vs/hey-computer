@@ -143,6 +143,6 @@ struct SwitcherOverlay: View {
         }
         .opacity(presentation.isOpen ? 1 : 0)
         .animation(.smooth(duration: PromptPresentation.fade), value: presentation.isOpen)
-        .themeColor(appState.themeManager.accent, needsYou: appState.themeManager.needsYou)
+        .themeColor(appState.themeManager.accent)
     }
 }

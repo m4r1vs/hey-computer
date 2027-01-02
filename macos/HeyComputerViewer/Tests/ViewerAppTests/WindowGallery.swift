@@ -20,13 +20,13 @@ import XCTest
 /// as controls have no color otherwise. Nothing can be seen, as in the `Gallery` of the cards.
 @MainActor
 final class WindowGallery: XCTestCase {
-    private final class FrontApp: NSApplication {
+    final class FrontApp: NSApplication {
         override var isActive: Bool { true }
         override var keyWindow: NSWindow? { WindowGallery.window }
         override var mainWindow: NSWindow? { WindowGallery.window }
     }
 
-    private final class FarWindow: NSWindow {
+    final class FarWindow: NSWindow {
         // Without these its pages have nothing in them.
         override var screen: NSScreen? { NSScreen.screens.first }
         override var occlusionState: NSWindow.OcclusionState { .visible }
@@ -39,7 +39,7 @@ final class WindowGallery: XCTestCase {
         @objc func _hasMainAppearance() -> Bool { true }
     }
 
-    private static weak var window: FarWindow?
+    static weak var window: FarWindow?
 
     private static let palettes = [
         ("olive", "129, 145, 63"), ("red", "120, 20, 25"), ("yellow", "240, 210, 40"), ("gray", "128, 128, 128"),
@@ -84,11 +84,17 @@ final class WindowGallery: XCTestCase {
                 let prompt = try await Self.state(file, .question, in: folder, isPrompt: true)
                 // The system tells it in the app.
                 prompt.themeManager.syncSystemColorScheme(isDark ? .dark : .light)
-                try await draw(
-                    "ask", PromptView(appState: prompt, presentation: presentation).background { OverlayTests.behind(isDark) },
-                    NSSize(width: PromptView.width + 2 * PromptView.margin, height: 860)
-                )
+                let ask = PromptView(appState: prompt, scene: PromptScene(isOpen: true)).background { OverlayTests.behind(isDark) }
+                let room = NSSize(width: PromptView.width + 2 * PromptView.margin, height: 860)
+                try await draw("ask", ask, room)
+                if name == "olive" { try await Self.speak(prompt) { try await draw("ask-\($0)", ask, room) } }
                 await prompt.bridge.stop()
+                if name == "olive" {
+                    for kind in [VoicePermissions.Kind.key, .microphone] {
+                        let note = PermissionNote(kind: kind, copy: SharedCopy.shared.voice, accent: prompt.themeManager.accent) { _ in }
+                        try await draw("permission-\(kind)", note.background { OverlayTests.behind(isDark) }, NSSize(width: 480, height: 260))
+                    }
+                }
                 let state = try await Self.state(file, .list, in: folder)
                 let picker = ConversationPicker(appState: state, limit: 9) { _ in }
                 picker.selectFirst()
@@ -172,12 +178,11 @@ final class WindowGallery: XCTestCase {
     /// The button of an empty composer, and with words coming in, and an answer that is read aloud.
     private static func speak(_ state: AppState, draw: (String) async throws -> Void) async throws {
         let settings = try XCTUnwrap(UserDefaults(suiteName: "hc-gallery"))
-        settings.set(false, forKey: Sounds.setting)
         defer { settings.removePersistentDomain(forName: "hc-gallery") }
         let words = OSAllocatedUnfairLock(initialState: "Which one is less crowded?")
         let voice = VoiceController(
             window: state, prompt: AppState(isPrompt: true),
-            surroundings: .init(places: { (nil, nil) }, openPrompt: {}, hasKeyboard: { true }, explain: { _ in }),
+            surroundings: .init(places: { (nil, nil) }, show: { _ in }, settle: {}, hasKeyboard: { true }, explain: { _ in }),
             settings: settings, source: ReadySource(), makeEar: { ToldEar(words) }, voice: SilentVoice()
         )
         try await draw("voice")
@@ -253,7 +258,7 @@ final class WindowGallery: XCTestCase {
         let thread = ViewerThread(id: "3", title: "When does the ferry leave?", turns: turns)
         func json(_ value: some Encodable) throws -> Any { try JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) }
         let data: [String: Any] = try [
-            "load_history": json(feed), "load_thread": json(thread), "boot": ["assetsDir": "", "profileThinkingLabels": [:], "remarkableAvailable": false, "remarkableDir": ""],
+            "load_history": json(feed), "load_thread": json(thread), "boot": ["assetsDir": "", "profileThinkingLabels": [:], "remarkableAvailable": false, "remarkableDir": "", "hasSounds": false],
             "render_markdown_file": ["title": "Knots", "filePath": "/tmp/notes/knots.md", "html": words(6), "markdown": "a"],
         ]
         let script = FileManager.default.temporaryDirectory.appendingPathComponent("hc-gallery-\(UUID().uuidString)")
@@ -338,7 +343,7 @@ final class WindowGallery: XCTestCase {
     }
 
     /// See the `Gallery` of the cards.
-    private static func compose(_ window: NSWindow) -> CGImage? {
+    static func compose(_ window: NSWindow) -> CGImage? {
         typealias Create = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
         guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else { return nil }
         return unsafeBitCast(symbol, to: Create.self)(.null, 1 << 3, UInt32(window.windowNumber), 1 | 1 << 3)?.takeRetainedValue()

@@ -9,21 +9,13 @@ import SwiftUI
 
 public extension View {
     /// At the root of every window, panel, sheet and popover. Words in it are `.accentText`.
-    /// `needsYou` is for what waits for the reader, and the same color while nobody gives another.
-    func themeColor(_ color: Color, needsYou: Color? = nil) -> some View {
-        cardAccent(color).environment(\.needsYou, needsYou ?? color)
-    }
+    func themeColor(_ color: Color) -> some View { cardAccent(color) }
 
     /// For a button beside others. With the theme color, each would ask for attention.
     func quietButton() -> some View { buttonStyle(.bordered).tint(nil) }
 
     /// The system's field, whose focus ring has the accent of the system and no other.
     func themeField() -> some View { modifier(ThemeField()) }
-}
-
-public extension EnvironmentValues {
-    /// Of a question of Computer and the count of those that wait, and of nothing else.
-    @Entry var needsYou = Color.accentColor
 }
 
 /// Words beside others, and those of an empty field. On glass the secondary color of the system is too near to

@@ -63,6 +63,9 @@ final class ScratchDaemon {
         notifications = false
         notifier = ["/usr/bin/true"]
         clipboard = ["/usr/bin/true"]
+
+        [present.speak]
+        sounds = false
         """.write(toFile: config, atomically: true, encoding: .utf8)
     }
 

@@ -45,6 +45,11 @@ public final class ConversationModel {
     private var isAwaitingAnswer = false {
         didSet { if isAwaitingAnswer != oldValue { onAwaitingAnswer(isAwaitingAnswer) } }
     }
+    /// For every change of `ConversationState.isAnswering`.
+    public var onAnswering: (Bool) -> Void = { _ in }
+    private var isAnswering = false {
+        didSet { if isAnswering != oldValue { onAnswering(isAnswering) } }
+    }
 
     /// What Computer waits for, and the conversation that an answer goes to.
     public var openQuestion: (conversation: UInt64, question: PendingQuestion)? {
@@ -99,6 +104,12 @@ public final class ConversationModel {
     public var lastAnswer: String? {
         for case .turn(let turn) in state.items.reversed() where !turn.turn.markdown.isEmpty { return turn.turn.markdown }
         return nil
+    }
+
+    /// Whether the last turn has ended without doing what it was asked to.
+    public var hasStopped: Bool {
+        for case .turn(let turn) in state.items.reversed() { return ["cancelled", "failed"].contains(turn.turn.status) }
+        return false
     }
 
     /// Its number, if it has one.
@@ -181,6 +192,7 @@ public final class ConversationModel {
             if let id = turn.turn.turnId, let local = turn.localId { cards.inputs.move(from: .local(local), to: .id(id)) }
         }
         isAwaitingAnswer = state.isAwaitingAnswer
+        isAnswering = state.isAnswering
         // Words change no card, and there are many.
         if case .chunk = event {} else { cards.inputs.show(CardSegment.current(in: state)) }
         let keys = Set(state.items.map(\.key))
@@ -248,11 +260,10 @@ public final class ConversationModel {
         ), place: place, hasSent: hasSent)
     }
 
-    public func setLook(_ look: PageLook, accent: Color, needsYou: Color) {
+    public func setLook(_ look: PageLook, accent: Color) {
         view.pool.look = look
-        guard cards.accent != accent || view.needsYou != needsYou else { return }
+        guard cards.accent != accent else { return }
         cards.accent = accent
-        view.needsYou = needsYou
         view.accentChanged()
     }
 

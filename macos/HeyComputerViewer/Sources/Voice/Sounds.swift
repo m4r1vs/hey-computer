@@ -11,25 +11,18 @@ public final class Sounds {
         public var path: String { "sounds/\(rawValue).wav" }
     }
 
-    /// In the settings of the app. On, unless it is set to false.
-    public static let setting = "voiceSounds"
-
-    private let settings: UserDefaults
+    /// `sounds` of `[present.speak]`, the same switch as on Linux.
+    private let areOn: () -> Bool
     private let file: (String) -> URL?
     private var players: [Name: AVAudioPlayer] = [:]
 
-    public init(settings: UserDefaults = .standard, file: @escaping (String) -> URL?) {
-        (self.settings, self.file) = (settings, file)
-    }
-
-    public var isOn: Bool {
-        get { settings.object(forKey: Self.setting) as? Bool ?? true }
-        set { settings.set(newValue, forKey: Self.setting) }
+    public init(areOn: @escaping () -> Bool, file: @escaping (String) -> URL?) {
+        (self.areOn, self.file) = (areOn, file)
     }
 
     /// Without the file it stays silent.
     public func play(_ name: Name) {
-        guard isOn, let player = player(name) else { return }
+        guard areOn(), let player = player(name) else { return }
         player.currentTime = 0
         player.play()
     }
