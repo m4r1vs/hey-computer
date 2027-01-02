@@ -49,6 +49,8 @@ const HINT: f64 = 20.0;
 /// The size of the words, the height of a line, and how many of those there can be. The first one that
 /// has room for the text is taken.
 pub const SIZES: [(f64, f64, i32); 3] = [(28.0, 36.0, 1), (22.0, 30.0, 3), (18.0, 26.0, 8)];
+/// As high the words in the field can get. More than that scrolls.
+const MOST: f64 = SIZES[2].1 * SIZES[2].2 as f64;
 /// Words in the drop and in the request.
 const SMALL: f64 = 18.0;
 /// The face in the drop.
@@ -82,6 +84,11 @@ pub struct Words {
 impl Words {
     fn field(&self, hint: f64) -> f64 {
         HIGH.max(self.high + 2.0 * PAD) + hint
+    }
+
+    /// Typed ones scroll when there are too many.
+    fn typed_field(&self, hint: f64) -> f64 {
+        self.field(hint).min(MOST + 2.0 * PAD + hint)
     }
 }
 
@@ -572,7 +579,7 @@ impl Stage {
     /// How high the field is for what is typed, whose size is returned.
     pub fn fit_field(&self, text: &str) -> usize {
         let words = self.fit(text);
-        let high = words.field(self.hint()) - HIGH;
+        let high = words.typed_field(self.hint()) - HIGH;
         self.change(|motion| go(&mut motion.grow, high));
         words.tier
     }
@@ -632,7 +639,7 @@ impl Stage {
             .asked
             .borrow()
             .as_ref()
-            .map(|asked| asked.words.field(0.0));
+            .map(|asked| asked.words.typed_field(0.0));
         self.change(|motion| {
             go(&mut motion.sent, 0.0);
             go(&mut motion.grow, high.unwrap_or(HIGH) - HIGH);
@@ -888,17 +895,26 @@ impl Stage {
             .text
             .measure(gtk4::Orientation::Vertical, WORDS as i32)
             .1;
-        let words = f64::from(words).min(SIZES[2].1 * f64::from(SIZES[2].2));
+        let words = f64::from(words).min(MOST);
         let size = motion.size.now();
-        let text = (high - below - words) / 2.0;
-        // From the left, where the words begin
+        // Where they will stand, or the lines would go up with each new one and come down again
+        let room = if settled {
+            HIGH + motion.grow.target()[0]
+        } else {
+            high
+        };
+        let text = (room - below - words) / 2.0;
+        // They grow from the left, where they begin, and from their own middle. The view is always as high
+        // as it can get: GTK goes to a new line as soon as that is typed, and when the view got higher only
+        // after that, the first line would be gone
         let aside = WORDS * (size - 1.0) / 2.0;
+        let down = (MOST - words) * (size - 1.0) / 2.0;
         put(
             &parts.text,
             left + LEFT + aside + cut,
-            field + text,
+            field + text + down,
             WORDS,
-            words,
+            MOST,
             size,
         );
         let line = SIZES[0].1;
