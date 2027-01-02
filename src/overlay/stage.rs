@@ -265,6 +265,8 @@ mod imp {
         pub(super) under: Cell<bool>,
         pub(super) behind: Cell<bool>,
         pub(super) holds: Cell<bool>,
+        /// How high the typed words are. The view says that one picture too late.
+        pub(super) typed: Cell<f64>,
         pub(super) heard: RefCell<Option<Words>>,
         pub(super) asked: RefCell<Option<Asked>>,
         pub(super) past: RefCell<Option<Past>>,
@@ -568,6 +570,7 @@ impl Stage {
     pub fn fit_field(&self, text: &str) -> usize {
         let words = self.fit(text);
         let high = words.typed_field(self.hint()) - HIGH;
+        self.imp().typed.set(words.high);
         self.change(|motion| go(&mut motion.grow, high));
         words.tier
     }
@@ -879,11 +882,7 @@ impl Stage {
             body.y + (body.high - high) / 2.0
         };
         let below = self.hint();
-        let words = parts
-            .text
-            .measure(gtk4::Orientation::Vertical, WORDS as i32)
-            .1;
-        let words = f64::from(words).min(MOST);
+        let words = imp.typed.get().min(MOST);
         let size = motion.size.now();
         // Where they will stand, or the lines would go up with each new one and come down again
         let room = if settled {

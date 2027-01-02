@@ -360,6 +360,7 @@ impl Flow {
             "{css}\n.hc-ask-foot {{ --hc-speed: {SPEED}; }}\n{}",
             include_str!("overlay.css")
         ));
+        self.field.set_size(self.tier.get());
         self.field.bar.set_tones(Tones::colored(role));
         self.answer.dress(dark);
     }
