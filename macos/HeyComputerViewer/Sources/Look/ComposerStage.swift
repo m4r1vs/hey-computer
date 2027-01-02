@@ -14,12 +14,10 @@ public final class ComposerStage {
     private weak var face: SeatView?
     /// In front of the glass, for a face that is not on its seat.
     private weak var front: FrontView?
-    private var waveDrawn = -1.0, wallsMoved = -1.0, time = 0.0
+    private var waveDrawn = -1.0, time = 0.0
 
     /// Where the glass is on its way between the menu bar and the composer.
     public let way = Way()
-
-    fileprivate let walls = Walls()
 
     public init() {}
 
@@ -156,11 +154,6 @@ public final class ComposerStage {
             wave.show(bar.ribbon)
         }
         if let face { face.show(bar, in: drop.hasFace && !drop.isBehind ? front : nil) }
-        let (left, right) = drop.isField ? bar.given : (0, 0)
-        // Not more often: each time SwiftUI draws the whole composer.
-        if abs(left - walls.left) + abs(right - walls.right) >= 0.25, abs(time - wallsMoved) >= 0.05 {
-            (walls.left, walls.right, wallsMoved) = (left, right, time)
-        }
     }
 
     fileprivate func redraw() {
@@ -260,31 +253,6 @@ public struct WayShape: InsettableShape {
         var shape = self
         shape.inset += amount
         return shape
-    }
-}
-
-// MARK: - Walls
-
-/// How far the ends of the pane give way under the wave, in points.
-@MainActor @Observable
-private final class Walls {
-    var left = 0.0
-    var right = 0.0
-}
-
-public extension View {
-    /// For the composer with its wave.
-    func givesWay(to stage: ComposerStage) -> some View { modifier(GivesWay(walls: stage.walls)) }
-}
-
-private struct GivesWay: ViewModifier {
-    let walls: Walls
-
-    func body(content: Content) -> some View {
-        let (left, right) = (walls.left, walls.right)
-        content.visualEffect { view, space in
-            view.scaleEffect(x: 1 + (left + right) / max(1, space.size.width)).offset(x: (right - left) / 2)
-        }
     }
 }
 

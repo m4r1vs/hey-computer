@@ -656,7 +656,6 @@ struct FloatingComposerView: View {
         }
         .background { ComposerWave(stage).padding(1) }
         .overlay { ComposerFront(stage).allowsHitTesting(false) }
-        .givesWay(to: stage)
         .onChange(of: moment, initial: true) { old, now in
             ended = now.ended(ended, after: old, hasStopped: appState.conversation.hasStopped)
             stage.show(now.state(ended))

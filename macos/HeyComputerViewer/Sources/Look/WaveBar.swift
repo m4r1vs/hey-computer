@@ -60,7 +60,6 @@ public struct WaveBar {
 
     private var caught = Sprung(0, Look.face.springs.mood, 0.02)
     private var ring: (x: Double, at: Double, power: Double)?
-    private var give = (left: Sprung(0, Look.face.springs.quick, 0.02), right: Sprung(0, Look.face.springs.quick, 0.02))
 
     /// What the face looks at while somebody types: the caret.
     var caret: CGPoint? { didSet { if caret != oldValue, state == .typing, phase == .seat { face.gaze = caret.map { .at($0) } } } }
@@ -78,7 +77,7 @@ public struct WaveBar {
             if newValue {
                 columns.calm()
                 ring = nil
-                for spring in [\WaveBar.caught, \.give.left, \.give.right, \.hop, \.squash] { self[keyPath: spring].jump(to: 0) }
+                for spring in [\WaveBar.caught, \.hop, \.squash] { self[keyPath: spring].jump(to: 0) }
             }
             if phase == .seat { express() }
             settle()
@@ -97,7 +96,6 @@ public struct WaveBar {
         let before = self.state
         (self.state, later) = (state, nil)
         flow.run(state == .thinking || state == .answering)
-        columns.damping = state == .stopped ? turn.vessel.stopped : turn.vessel.damping
         live()
         // A short answer is over before the face is on its seat.
         if before == .thinking { cheers = state == .answering || state == .answer }
@@ -105,13 +103,8 @@ public struct WaveBar {
         settle()
     }
 
-    /// A step of the work: the crest jumps and throws a swell to both sides.
-    mutating func step() {
-        guard !isStill else { return }
-        flow.jump()
-        columns.lift(flow.ribbon(size).crest * Columns.width / size.width, width: turn.step.width, height: turn.step.height)
-        if phase == .seat { hop.kick(-look.hop) }
-    }
+    /// A step of the work. The wave goes on as it was: it says that Computer works, not how often.
+    mutating func step() { if phase == .seat, !isStill { hop.kick(-look.hop) } }
 
     mutating func point(at place: CGPoint?) { if phase == .seat { face.point(at: place) } }
     func isOnFace(_ place: CGPoint) -> Bool { phase == .seat && face.isAt(place) }
@@ -143,9 +136,6 @@ public struct WaveBar {
 
     /// What was said is thrown away.
     mutating func sulk() { face.mood = .sulking }
-
-    /// How far the walls have given way.
-    var given: (left: Double, right: Double) { (give.left.value, give.right.value) }
 
     // MARK: The face
 
@@ -378,20 +368,7 @@ public struct WaveBar {
         let fast = dt * Motion.speed
         hop.step(fast); squash.step(fast); caught.step(fast); face.step(dt)
         if let at = ring?.at, now - at > 1.4 { ring = nil }
-        if !isStill {
-            columns.step(dt)
-            pushWalls(dt)
-        }
+        if !isStill { columns.step(dt) }
         settle()
-    }
-
-    /// A wall gives way under the wave that stands at it, and gets harder the further it is pushed.
-    private mutating func pushWalls(_ dt: Double) {
-        let vessel = turn.vessel
-        func want(_ high: Double) -> Double { max(vessel.least, vessel.most * tanh(vessel.give * high / vessel.most)) }
-        give.left.go(to: want(columns.ends.left), isStill: false)
-        give.right.go(to: want(columns.ends.right), isStill: false)
-        give.left.step(dt)
-        give.right.step(dt)
     }
 }

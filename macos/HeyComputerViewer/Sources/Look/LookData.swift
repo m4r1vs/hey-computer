@@ -70,11 +70,9 @@ struct SpringLook: Decodable, Equatable, Sendable {
 
 /// Some keys of the file are for the flat wave of the other apps.
 struct TurnLook: Decodable, Sendable {
-    struct Wave: Decodable, Sendable { let startMs, crossingMs: Double; let jump: Jump }
-    /// What a step does to the crest.
-    struct Jump: Decodable, Sendable { let height, velocity, damping, stiffness: Double }
-    struct Flow: Decodable, Sendable { let running, drifting, glide: Double }
-    struct Vessel: Decodable, Sendable { let speed, pull, damping, stopped, give, most, least: Double }
+    struct Wave: Decodable, Sendable { let startMs, crossingMs: Double }
+    struct Flow: Decodable, Sendable { let drifting, glide: Double }
+    struct Vessel: Decodable, Sendable { let speed, pull, stopped: Double }
     /// Each of `lifts` is a place beside the middle, a width and a height, and `push` a width and a speed.
     struct Splash: Decodable, Sendable { let lifts: [[Double]]; let push: [Double] }
     struct Bump: Decodable, Sendable { let height, width: Double }
@@ -85,7 +83,6 @@ struct TurnLook: Decodable, Sendable {
     let flow: Flow
     let vessel: Vessel
     let splash: Splashes
-    let step: Bump
     let needsYou: NeedsYou
 }
 
