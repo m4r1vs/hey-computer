@@ -134,6 +134,23 @@ final class LookTests: XCTestCase {
         XCTAssertEqual(bar.pace, .infinity)
     }
 
+    func testItsBodyHasAnotherShapeWithEveryBeatOfListening() {
+        var face = Face(seed: 3)
+        let usual = face.radii
+        face.advance(20)
+        XCTAssertEqual(face.radii, usual)
+        face.mood = .listening
+        var before = usual
+        for _ in 0..<12 {
+            face.advance(0.65)
+            XCTAssertNotEqual(face.radii, before)
+            before = face.radii
+        }
+        face.mood = .reading
+        face.advance(2)
+        XCTAssertEqual(face.radii, usual)
+    }
+
     /// The drop never has the keyboard, and a face that is held there for a minute is no picture of one.
     func testItLivesInTheDrop() {
         var bar = WaveBar(seed: 3)

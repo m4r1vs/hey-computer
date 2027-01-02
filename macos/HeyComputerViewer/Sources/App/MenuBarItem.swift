@@ -8,6 +8,8 @@ import ViewerShared
 protocol MenuBarFace: AnyObject {
     /// Its middle, or where it would be if the menu bar of this screen had it.
     func place(on screen: NSScreen) -> CGPoint
+    /// Whether the items beside it are white, which goes by the picture behind the menu bar.
+    var isDark: Bool { get }
     /// False while the face is in the prompt: there is only one.
     var hasFace: Bool { get set }
 }
@@ -122,6 +124,8 @@ final class MenuBarItem: NSObject, MenuBarFace {
             return true
         }
     }
+
+    var isDark: Bool { item.button?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua }
 
     func place(on screen: NSScreen) -> CGPoint {
         // It is drawn a little below the middle, and moves when other items come and go, and is nowhere for a moment after the start.

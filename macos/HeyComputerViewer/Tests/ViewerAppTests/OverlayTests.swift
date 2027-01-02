@@ -12,6 +12,7 @@ import XCTest
 @MainActor
 final class NoMenuBar: MenuBarFace {
     var hasFace = true
+    let isDark = true
     func place(on screen: NSScreen) -> CGPoint { CGPoint(x: screen.frame.midX, y: screen.frame.maxY - 12) }
 }
 

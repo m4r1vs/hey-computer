@@ -46,7 +46,7 @@ struct FaceLook: Decodable, Sendable {
         let glances: [CGPoint]
         let ponderMs: [Double]
         let ponders: [CGPoint]
-        let restAfterMs, turnMs, answerMs, puzzledMs: Double
+        let restAfterMs, turnMs, beatMs, answerMs, puzzledMs: Double
     }
 
     /// Into the wave and out of it.

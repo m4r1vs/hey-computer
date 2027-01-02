@@ -660,6 +660,7 @@ struct FloatingComposerView: View {
             ended = now.ended(ended, after: old, hasStopped: appState.conversation.hasStopped)
             stage.show(now.state(ended))
         }
+        .onChange(of: heard?.isOver == false, initial: true) { stage.listen($1) }
         .onChange(of: heard.map { Way.inDrop($0.size, font: $0.font.pointSize) } ?? .zero) { stage.hold($1) }
         .onChange(of: appState.stepCount) { stage.step() }
     }

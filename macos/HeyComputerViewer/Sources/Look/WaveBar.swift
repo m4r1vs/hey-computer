@@ -28,6 +28,9 @@ public struct WaveBar {
         var nearness = 1.0
         /// How much of its body it has. Without one there are only eyes and brows.
         var trunk = 1.0
+        /// How much its eyes have of the color of the menu bar, which goes by the picture behind it and not by the
+        /// appearance of the system.
+        var barInk = 0.0
     }
 
     /// The width of the face, and where its middle is from the left edge of the composer.
@@ -67,6 +70,16 @@ public struct WaveBar {
     /// Its window has it. Without the keyboard the wave and the face move while Computer works, and hold still
     /// at rest.
     var hasKeyboard = true { didSet { live() } }
+
+    /// The key is down. The wave takes no notice of that.
+    var isListening = false {
+        didSet {
+            guard isListening != oldValue else { return }
+            if isListening { later = nil }
+            // Words that were thrown away have another look already.
+            if phase == .seat || phase == .carried, isListening || face.mood == .listening { express() }
+        }
+    }
 
     var isStill: Bool {
         get { flow.isStill }
@@ -146,6 +159,10 @@ public struct WaveBar {
 
     private mutating func express() {
         let life = Look.face.life
+        if isListening {
+            (face.mood, face.gaze) = (.listening, nil)
+            return
+        }
         switch state {
         case .rest: (face.mood, face.gaze) = (.calm, nil)
         case .typing: (face.mood, face.gaze) = (.reading, caret.map { .at($0) })

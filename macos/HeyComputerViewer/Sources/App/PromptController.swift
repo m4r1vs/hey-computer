@@ -106,6 +106,7 @@ final class PromptController {
             let face = menuBar.place(on: screen)
             (scene.roof, scene.icon) = (screen.frame.maxY - screen.visibleFrame.maxY, CGPoint(x: face.x - frame.minX, y: frame.maxY - face.y))
         }
+        scene.stage.isBarDark = menuBar.isDark
         menuBar.hasFace = false
         panel.takesInput = false
         panel.isAboveMenuBar = true
@@ -137,6 +138,7 @@ final class PromptController {
     private func leave(hasAnswer: Bool = false, sulks: Bool = false) {
         round += 1
         let round = round, panel = panel, wasOpen = scene.isOpen
+        scene.stage.isBarDark = menuBar.isDark
         let seconds = scene.close(hasAnswer: hasAnswer, sulks: sulks)
         if let panel {
             panel.takesInput = false

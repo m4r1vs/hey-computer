@@ -27,6 +27,9 @@ public final class ComposerStage {
         change { $0.show(state) }
     }
 
+    /// Somebody speaks: the face shows that it hears.
+    public func listen(_ isListening: Bool) { change { $0.isListening = isListening } }
+
     /// A step of the work.
     public func step() { change { $0.step() } }
 
@@ -52,6 +55,9 @@ public final class ComposerStage {
         (drop.icon, drop.roof, drop.field) = (icon, roof, field)
         draw()
     }
+
+    /// Whether the items of the menu bar are white.
+    public var isBarDark = false
 
     /// A drop comes out of the menu bar, with the face in it.
     public func comeOut() { move { $0.comeOut() } }
@@ -444,6 +450,7 @@ public final class SeatView: NSView {
         if bead.layer.superlayer !== layer { layer.addSublayer(bead.layer) }
         var at = bar.place
         at.y = bar.size.height - at.y
+        bead.isBarDark = stage.isBarDark
         bead.show(bar.face, at, in: window)
     }
 

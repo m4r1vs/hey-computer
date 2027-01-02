@@ -47,7 +47,7 @@ struct FacePicture {
         let shape = trunk.rotated(by: pushed).scaledBy(x: 1 - pressing.flat * press, y: 1 + pressing.wide * press)
             .rotated(by: spin - pushed)
         let dent = pressing.dent * press * min(1, hypot(face.pressPoint.x, face.pressPoint.y) * 2)
-        let radii = Look.face.outlines["cookie9"]!, count = radii.count
+        let radii = face.radii, count = radii.count
         let points = radii.enumerated().map { index, radius in
             let angle = Double(index) * 2 * .pi / Double(count), off = angle - (pushed - spin)
             let far = dent == 0 ? radius : radius - dent * bell(atan2(sin(off), cos(off)), pressing.dentWidth)
@@ -133,8 +133,10 @@ extension FacePicture {
         /// It lies on a page and not on a picture, where the glass has to carry the eyes alone.
         let isOnPaper: Bool
 
-        /// The color of the eyes, as of words on glass.
-        var ink: CGColor { isDark ? .gray(1, 0.92) : .gray(0, 0.84) }
+        /// The color of the eyes, as of words on glass. `barInk` is how much they have of that of the menu bar.
+        func ink(_ barInk: Double, isBarDark: Bool) -> CGColor {
+            .gray(mix(isDark ? 1 : 0, isBarDark ? 1 : 0, barInk), mix(isDark ? 0.92 : 0.84, 0.85, barInk))
+        }
     }
 
     // In contexts whose y goes down and whose origin is the middle. `scale` is how many pixels a point has.
@@ -212,10 +214,10 @@ extension FacePicture {
         }
     }
 
-    func drawEyes(_ glass: Glass, in context: CGContext, scale: Double, hasShadow: Bool) {
+    func drawEyes(_ glass: Glass, _ ink: CGColor, in context: CGContext, scale: Double, hasShadow: Bool) {
         if hasShadow { shadow(glass.isDark ? 0.4 : 0.2, blur: 0.035, down: 0.014, in: context, scale) }
         context.addPath(eyes)
-        context.setFillColor(glass.ink)
+        context.setFillColor(ink)
         context.fillPath()
     }
 

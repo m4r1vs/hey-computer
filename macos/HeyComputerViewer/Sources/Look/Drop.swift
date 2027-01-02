@@ -27,15 +27,13 @@ struct Drop {
     static let ball = 30.0
     private static let rest = 42.0
     static let corner = 24.0
-    /// The size of the face in the menu bar, and in the drop, which is its body.
+    /// The size of the face in the menu bar, and in the drop.
     static let inBar = 27.0
     private static let inDrop = 50.0
     /// Beside the words, and from the left edge of the drop to them.
     static let words = (room: 24.0, left: 62.0, size: 13.0)
     /// The glass widens late, so it is a drop for most of its way.
     private static let widens = 1.7
-    /// It hangs on to the menu bar until it is so far out.
-    private static let tearsAt = 0.94
     /// From the release of the key until the face is on its seat, and until nothing is left. An answer goes first.
     static let lands = 0.46
     private static let packs = 0.29, folds = 0.21
@@ -53,7 +51,6 @@ struct Drop {
 
     private var out = Sprung(1, emerge, 0.001), flow = Sprung(1, flows, 0.0006)
     private var wide = Sprung(0, grow, 0.05), tall = Sprung(2 * ball, grow, 0.05)
-    private var torn = Eased(1)
     private var flight: Flight?
     /// It closes, and is over in so many seconds.
     private var next: (seconds: Double, step: Step)?
@@ -70,7 +67,7 @@ struct Drop {
     var part: Double { min(1, max(0, flow.value)) }
     var isField: Bool { part == 1 && !flow.isMoving }
     var isMoving: Bool {
-        out.isMoving || flow.isMoving || wide.isMoving || tall.isMoving || torn.isMoving || flight != nil || next != nil
+        out.isMoving || flow.isMoving || wide.isMoving || tall.isMoving || flight != nil || next != nil
     }
 
     // MARK: What happens
@@ -79,7 +76,7 @@ struct Drop {
     mutating func comeOut() {
         if out.value == 0 || isField {
             (out, flow) = (Sprung(0, Self.emerge, 0.001), Sprung(0, Self.flows, 0.0006))
-            (wide, tall, torn) = (Sprung(0, Self.grow, 0.05), Sprung(2 * Self.ball, Self.grow, 0.05), Eased(0))
+            (wide, tall) = (Sprung(0, Self.grow, 0.05), Sprung(2 * Self.ball, Self.grow, 0.05))
         }
         (isHeld, hasFace, isBehind, isUnder, flight, next) = (true, true, false, false, nil, nil)
         out.kind = Self.emerge.spring
@@ -98,7 +95,6 @@ struct Drop {
         let drop = drop, y = drop.rect.midY
         (isHeld, isUnder, next) = (false, false, nil)
         out.go(to: 1, isStill: isStill)
-        torn.go(to: 1, ms: 280, isStill: isStill)
         flow.kind = (isQuick ? Self.quick : Self.flows).spring
         flow.go(to: 1, isStill: isStill)
         // Not beyond the edge of the screen: after a tap the drop is hardly out of the menu bar.
@@ -135,7 +131,6 @@ struct Drop {
     mutating func leave() {
         (isHeld, next) = (false, nil)
         hold(.zero)
-        torn.go(to: 1, ms: 280, isStill: isStill)
         out.kind = Self.withdraw.spring
         out.go(to: 0, isStill: isStill)
     }
@@ -146,8 +141,7 @@ struct Drop {
 
     /// What has just come to pass.
     mutating func step(_ dt: Double) -> Moment? {
-        out.step(dt); flow.step(dt); wide.step(dt); tall.step(dt); torn.step(dt)
-        if isHeld, out.value >= Self.tearsAt, !torn.isMoving, torn.value == 0 { torn.go(to: 1, ms: 280, isStill: isStill) }
+        out.step(dt); flow.step(dt); wide.step(dt); tall.step(dt)
         if let (seconds, step) = next {
             next = (seconds - dt, step)
             if seconds <= dt {
@@ -194,8 +188,9 @@ struct Drop {
         )
     }
 
-    /// What stays in the menu bar while the drop hangs on to it, from 0 to 1. The system melts both into one.
-    var root: Double { min(1, out.value * 5) * (1 - torn.value) * (1 - part) }
+    /// What there is of it in the menu bar while the drop hangs on to that, from 0 to 1. The system melts both into
+    /// one. It is gone when the drop is there, as it would be a thing of its own then.
+    var root: Double { min(1, out.value * 5) * (1 - smoothstep(0.35, 0.95, out.value)) * (1 - part) }
 
     private var faceInDrop: Double { mix(Self.inBar, Self.inDrop, min(1, max(0, out.value))) }
 
@@ -203,6 +198,8 @@ struct Drop {
     mutating func face() -> WaveBar.Place {
         guard let body else { return WaveBar.Place(x: field.minX, y: field.minY, nearness: 0) }
         let part = part, size = min(1, body.radius / Self.ball)
+        // In the menu bar there are only its eyes, in the color of that.
+        let trunk = smoothstep(0.3, 0.9, out.value), barInk = 1 - smoothstep(0.1, 0.8, out.value)
         var home = CGPoint(x: body.rect.minX + Self.ball * size, y: body.rect.midY), large = faceInDrop
         if let flight {
             // From where it was to where its goal is now: the glass moves below it in the meantime.
@@ -215,7 +212,7 @@ struct Drop {
             let squash = 0.1 * smoothstep(200, 900, abs((1 - 2 * t) * 4 * flight.high / flight.time))
             return WaveBar.Place(
                 x: mix(flight.from.x, goal.x, t), y: y, angle: flight.lean * sin(.pi * t), wide: 1 - squash / 2, high: 1 + squash,
-                nearness: large / full, trunk: flight.isOut ? smoothstep(0, 0.3, t) : 1 - smoothstep(0.55, 0.85, t)
+                nearness: large / full, trunk: trunk, barInk: barInk
             )
         }
         if part == 0 {
@@ -225,6 +222,6 @@ struct Drop {
         } else if isUnder {
             large *= 1 - smoothstep(0.05, 0.6, part)
         }
-        return WaveBar.Place(x: home.x, y: home.y, nearness: large / WaveBar.face.size, trunk: 0)
+        return WaveBar.Place(x: home.x, y: home.y, nearness: large / WaveBar.face.size, trunk: trunk, barInk: barInk)
     }
 }

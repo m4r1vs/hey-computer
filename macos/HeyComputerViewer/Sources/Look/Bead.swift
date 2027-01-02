@@ -11,7 +11,8 @@ final class Bead {
     private let size: Double
     private let lens = Lens("face", [.bend])
     private let trunk = CALayer(), front = CALayer()
-    private var drawn: (body: CGPath, eyes: CGPath, scale: Double)?
+    private var drawn: (body: CGPath, eyes: CGPath, ink: CGColor, scale: Double)?
+    var isBarDark = false
     var glass = FacePicture.Glass(isDark: false, accent: .black, isOnPaper: true) { didSet { if glass != oldValue { drawn = nil } } }
 
     init(size: Double) {
@@ -42,10 +43,11 @@ final class Bead {
             trunk.sublayers?.last?.contents = picture(scale) { now.drawBody(glass, in: $0, scale: scale) }
             lens?.show(map(now, window.screen?.colorSpace?.cgColorSpace ?? CGColorSpaceCreateDeviceRGB()), in: trunk.bounds)
         }
-        if drawn?.eyes != now.eyes || drawn?.scale != scale {
-            front.contents = picture(scale) { now.drawEyes(glass, in: $0, scale: scale, hasShadow: !trunk.isHidden) }
+        let ink = glass.ink(place.barInk, isBarDark: isBarDark)
+        if drawn?.eyes != now.eyes || drawn?.ink != ink || drawn?.scale != scale {
+            front.contents = picture(scale) { now.drawEyes(glass, ink, in: $0, scale: scale, hasShadow: !trunk.isHidden) }
         }
-        drawn = (trunk.isHidden ? CGMutablePath() : now.body, now.eyes, Double(scale))
+        drawn = (trunk.isHidden ? CGMutablePath() : now.body, now.eyes, ink, Double(scale))
     }
 
     /// Its middle is its origin, its unit is a point, and its y goes down.
