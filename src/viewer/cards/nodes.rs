@@ -15,6 +15,7 @@ use markdown_reformed::colors as code_colors;
 use markdown_reformed::highlight::highlight_lines;
 
 use super::super::icons::{Sign, SignIcon};
+use super::super::motion;
 use super::{
     CardEnv, charts, cover, icon_glyph, insert_pango_attr, is_safe_image_url, is_safe_url,
     make_icon_label, parse_hex_u16, snap_slider_value, tone_badge_class, tone_fg_class,
@@ -409,7 +410,7 @@ fn build_disclosure(env: &Rc<CardEnv>, title: &str, open: bool, children: &[Node
 
     let revealer = gtk4::Revealer::new();
     revealer.set_transition_type(gtk4::RevealerTransitionType::SlideDown);
-    revealer.set_transition_duration(160);
+    revealer.set_transition_duration(motion::sped_up(160));
     revealer.set_reveal_child(open);
     revealer.set_child(Some(&body));
 
@@ -1059,6 +1060,8 @@ fn build_button(
         Tone::Bad => btn.add_css_class("hc-danger"),
         Tone::Good => btn.add_css_class("hc-success"),
         Tone::Warn => btn.add_css_class("hc-accent"),
+        // Words alone are how a link looks in a card
+        Tone::Neutral if matches!(action, Some(Action::Url { .. })) => btn.add_css_class("hc-link"),
         Tone::Neutral => {}
     }
 
@@ -1688,7 +1691,7 @@ fn build_pages(env: &Rc<CardEnv>, current: u32, pages: &[Page]) -> gtk4::Widget 
     stack.set_vhomogeneous(false);
     stack.set_hhomogeneous(false);
     stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
-    stack.set_transition_duration(140);
+    stack.set_transition_duration(motion::sped_up(140));
     stack.set_hexpand(true);
 
     for (idx, page) in pages.iter().enumerate() {

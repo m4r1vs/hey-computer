@@ -18,7 +18,7 @@ use wayland_shell_daemon::theme;
 use super::edge::{self, BALL, Drop, TEAR_MS, TEARS_AT};
 use crate::look::Rgba;
 use crate::look::bar::{Carried, Phase};
-use crate::look::motion::{Kind, Spring, Tween, lerp, smooth};
+use crate::look::motion::{Kind, SPEED, Spring, Tween, lerp, smooth, sped_up};
 use crate::look::path::Path;
 use crate::viewer::composer::LARGE;
 use crate::viewer::motion::animated;
@@ -49,6 +49,8 @@ const HINT: f64 = 20.0;
 /// The size of the words, the height of a line, and how many of those there can be. The first one that
 /// has room for the text is taken.
 pub const SIZES: [(f64, f64, i32); 3] = [(28.0, 36.0, 1), (22.0, 30.0, 3), (18.0, 26.0, 8)];
+/// As high the words in the field can get. More than that scrolls.
+const MOST: f64 = SIZES[2].1 * SIZES[2].2 as f64;
 /// Words in the drop and in the request.
 const SMALL: f64 = 18.0;
 /// The face in the drop.
@@ -82,6 +84,11 @@ pub struct Words {
 impl Words {
     fn field(&self, hint: f64) -> f64 {
         HIGH.max(self.high + 2.0 * PAD) + hint
+    }
+
+    /// Typed ones scroll when there are too many.
+    fn typed_field(&self, hint: f64) -> f64 {
+        self.field(hint).min(MOST + 2.0 * PAD + hint)
     }
 }
 
@@ -234,7 +241,7 @@ impl Parts {
 /// What somebody waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Moment {
-    /// The face sits on its edge.
+    /// The face sits on the field.
     Seated,
     /// The words of the request are in the field again.
     Back,
@@ -257,17 +264,15 @@ mod imp {
         /// It comes up in the drop from under the wave.
         pub(super) under: Cell<bool>,
         pub(super) behind: Cell<bool>,
-        pub(super) level: Cell<f64>,
-        pub(super) float: Cell<f64>,
         pub(super) holds: Cell<bool>,
+        /// How high the typed words are. The view says that one picture too late.
+        pub(super) typed: Cell<f64>,
         pub(super) heard: RefCell<Option<Words>>,
         pub(super) asked: RefCell<Option<Asked>>,
         pub(super) past: RefCell<Option<Past>>,
         pub(super) sheet: Cell<bool>,
         /// How high the answer is laid out, whatever is seen of it.
         pub(super) laid: Cell<f64>,
-        /// The edge that the wave knows.
-        pub(super) told: Cell<f64>,
         pub(super) waits: RefCell<Vec<(Moment, Then)>>,
         pub(super) run: Cell<u64>,
         pub(super) clock: Cell<bool>,
@@ -346,9 +351,9 @@ impl Stage {
     // ---- Time ----------------------------------------------------------------
 
     /// Calls `then` later, if nothing else has begun until then.
-    pub fn after(&self, ms: u64, then: impl FnOnce() + 'static) {
+    pub fn after(&self, ms: u32, then: impl FnOnce() + 'static) {
         let (run, weak) = (self.imp().run.get(), self.downgrade());
-        glib::timeout_add_local_once(Duration::from_millis(ms), move || {
+        glib::timeout_add_local_once(Duration::from_millis(ms.into()), move || {
             if weak
                 .upgrade()
                 .is_some_and(|stage| stage.imp().run.get() == run)
@@ -378,7 +383,7 @@ impl Stage {
         self.add_tick_callback(move |stage, clock| {
             let now = clock.frame_time();
             let passed = last.replace(Some(now)).map_or(0, |last: i64| now - last);
-            if stage.frame((passed as f64 / 1e6).min(0.1)) {
+            if stage.frame((passed as f64 / 1e6).min(0.1 / SPEED)) {
                 glib::ControlFlow::Continue
             } else {
                 stage.imp().clock.set(false);
@@ -399,11 +404,8 @@ impl Stage {
             }
             motion.moving()
         };
-        if imp.holds.get() {
-            imp.float.set(imp.float.get() + dt * TAU / edge::FLOAT);
-        }
         let landed = imp.flight.borrow_mut().as_mut().is_some_and(|flight| {
-            flight.passed += dt;
+            flight.passed += dt * SPEED;
             flight.passed >= flight.time
         });
         if landed {
@@ -420,7 +422,7 @@ impl Stage {
         self.queue_allocate();
         self.queue_draw();
         self.tell();
-        moving || imp.holds.get() || imp.flight.borrow().is_some()
+        moving || imp.flight.borrow().is_some()
     }
 
     /// Calls those whose moment has come.
@@ -455,7 +457,6 @@ impl Stage {
         let imp = self.imp();
         self.calm();
         imp.holds.set(true);
-        imp.level.set(0.0);
         imp.asked.take();
         imp.past.take();
         imp.heard.take();
@@ -470,18 +471,11 @@ impl Stage {
             motion.out.jump([out]);
             go(&mut motion.out, 1.0);
         });
-        self.hang(0.0);
     }
 
     /// The key is up, or the words are thrown away.
     pub fn let_go(&self) {
         self.imp().holds.set(false);
-        self.imp().level.set(0.0);
-    }
-
-    /// How loud the voice is.
-    pub fn hear(&self, level: f64) {
-        self.imp().level.set(level);
     }
 
     /// The words so far. `live` may still change.
@@ -572,7 +566,8 @@ impl Stage {
     /// How high the field is for what is typed, whose size is returned.
     pub fn fit_field(&self, text: &str) -> usize {
         let words = self.fit(text);
-        let high = words.field(self.hint()) - HIGH;
+        let high = words.typed_field(self.hint()) - HIGH;
+        self.imp().typed.set(words.high);
         self.change(|motion| go(&mut motion.grow, high));
         words.tier
     }
@@ -632,7 +627,7 @@ impl Stage {
             .asked
             .borrow()
             .as_ref()
-            .map(|asked| asked.words.field(0.0));
+            .map(|asked| asked.words.typed_field(0.0));
         self.change(|motion| {
             go(&mut motion.sent, 0.0);
             go(&mut motion.grow, high.unwrap_or(HIGH) - HIGH);
@@ -674,7 +669,7 @@ impl Stage {
         self.move_past();
         if open && animated() {
             let stage = self.clone();
-            self.after(210, move || stage.pack());
+            self.after(sped_up(210), move || stage.pack());
         } else {
             self.pack();
         }
@@ -711,7 +706,7 @@ impl Stage {
             go_as(&mut motion.flow, 0.0, PACK);
         });
         let stage = self.clone();
-        self.after(290, move || stage.leave());
+        self.after(sped_up(290), move || stage.leave());
     }
 
     /// The drop goes back over the edge. Look for [`Moment::Gone`].
@@ -808,12 +803,6 @@ impl Stage {
         }
     }
 
-    /// The edge that the face looks over is so far above the field.
-    fn hang(&self, above: f64) {
-        self.imp().told.set(above);
-        self.parts().bar.set_line(above, above);
-    }
-
     fn place(&self) {
         let imp = self.imp();
         if self.width() == 0 {
@@ -830,17 +819,6 @@ impl Stage {
         let settled = part >= 1.0;
         let corner = [left, field];
 
-        // The face looks over the edge of the answer, which often stands still while the field goes down.
-        // When it dives, its goal is in the field
-        let above = (motion.open.now() + GAP).max(0.0);
-        let follows = match parts.bar.phase() {
-            Phase::Seat => !motion.open.moving(),
-            Phase::Dive | Phase::Under => true,
-            Phase::Rise => false,
-        };
-        if follows && (above - imp.told.get()).abs() > 0.02 {
-            self.hang(above);
-        }
         if imp.rides.get() {
             parts.bar.carry(Some(self.carried(motion, body, corner)));
         }
@@ -852,7 +830,6 @@ impl Stage {
                 (!settled || motion.flow.moving()).then(|| body.outline(corner))
             },
             behind: imp.behind.get(),
-            shift: imp.told.get() - above,
         });
 
         let put = |child: &gtk4::Widget, x: f64, y: f64, wide: f64, high: f64, scale: f64| {
@@ -884,21 +861,26 @@ impl Stage {
             body.y + (body.high - high) / 2.0
         };
         let below = self.hint();
-        let words = parts
-            .text
-            .measure(gtk4::Orientation::Vertical, WORDS as i32)
-            .1;
-        let words = f64::from(words).min(SIZES[2].1 * f64::from(SIZES[2].2));
+        let words = imp.typed.get().min(MOST);
         let size = motion.size.now();
-        let text = (high - below - words) / 2.0;
-        // From the left, where the words begin
+        // Where they will stand, or the lines would go up with each new one and come down again
+        let room = if settled {
+            HIGH + motion.grow.target()[0]
+        } else {
+            high
+        };
+        let text = (room - below - words) / 2.0;
+        // They grow from the left, where they begin, and from their own middle. The view is always as high
+        // as it can get: GTK goes to a new line as soon as that is typed, and when the view got higher only
+        // after that, the first line would be gone
         let aside = WORDS * (size - 1.0) / 2.0;
+        let down = (MOST - words) * (size - 1.0) / 2.0;
         put(
             &parts.text,
             left + LEFT + aside + cut,
-            field + text,
+            field + text + down,
             WORDS,
-            words,
+            MOST,
             size,
         );
         let line = SIZES[0].1;
@@ -959,14 +941,12 @@ impl Stage {
                 [x, y, wide, high].map(|value| value.round() as i32)
             };
             pieces.push(whole(body.x, body.y, body.wide, body.high));
-            let mut edge = body.y;
             if motion.open.now() > 0.5 {
-                edge = self.top();
-                pieces.push(whole(self.left(), edge, WIDE, motion.open.now()));
+                pieces.push(whole(self.left(), self.top(), WIDE, motion.open.now()));
             }
             // The face can be poked
             let (x, high) = (self.left() + SEAT - FACE / 2.0, FACE * (0.5 + SUNK));
-            pieces.push(whole(x, edge - high, FACE, high));
+            pieces.push(whole(x, body.y - high, FACE, high));
         }
         if *imp.region.borrow() == pieces {
             return;
@@ -1000,7 +980,7 @@ impl Stage {
         let home = [body.x + BALL, body.y + high / 2.0];
         let mut flight = imp.flight.borrow_mut();
         let Some(flight) = flight.as_mut() else {
-            let mut size = IN_DROP * (1.0 + 0.12 * imp.level.get());
+            let mut size = IN_DROP;
             if imp.under.get() {
                 size *= (1.0 - smooth(0.05, 0.6, part)).max(0.001);
             }
@@ -1152,8 +1132,6 @@ impl Stage {
             Drop {
                 out: motion.out.now().clamp(0.0, 1.3),
                 torn: motion.torn.now(),
-                level: imp.level.get(),
-                phase: imp.float.get(),
                 at: body.x + BALL,
             }
             .draw(&mut drop);

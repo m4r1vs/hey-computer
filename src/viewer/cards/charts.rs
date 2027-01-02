@@ -2019,7 +2019,7 @@ pub(crate) fn build_agenda(env: &Rc<CardEnv>, entries: &[Entry]) -> gtk4::Widget
             if let Some(when) = entry.when.as_deref().filter(|s| !s.is_empty()) {
                 let lbl = gtk4::Label::builder()
                     .label(when)
-                    .css_classes(["hc-card-item-meta"])
+                    .css_classes(["hc-card-when"])
                     .xalign(1.0)
                     .build();
                 if entry.faint || entry.look == Look::Free {
@@ -2083,7 +2083,7 @@ pub(crate) fn build_agenda(env: &Rc<CardEnv>, entries: &[Entry]) -> gtk4::Widget
         };
         let title_lbl = gtk4::Label::builder()
             .label(&entry.title)
-            .css_classes([title_cls])
+            .css_classes([title_cls, "hc-card-entry"])
             .xalign(0.0)
             .wrap(true)
             .wrap_mode(pango::WrapMode::WordChar)

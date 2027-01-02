@@ -94,15 +94,13 @@ pub struct Glyph {
 }
 
 /// The brows go up by units of the glyph, `frown` turns their inner ends down
-/// and `tilt` the whole face. `open` is the height of the pupils. With a `voice`
-/// the brows go up by so much more at the loudest.
+/// and `tilt` the whole face. `open` is the height of the pupils.
 #[derive(Debug, Deserialize)]
 pub struct MoodLook {
     pub lifts: [f64; 2],
     pub frown: f64,
     pub open: f64,
     pub tilt: f64,
-    pub voice: f64,
 }
 
 /// For so long it looks like that, and then goes on to the next one.
@@ -128,7 +126,7 @@ pub struct Springs {
     pub lean: Kind,
     /// The brows of a mood, and a new shape.
     pub mood: Kind,
-    /// Pupils that open, a press, a voice, a hop, a wall of the bar.
+    /// Pupils that open, a press, a hop, a wall of the bar.
     pub quick: Kind,
     /// The eyes turn inwards.
     pub near: Kind,
@@ -190,7 +188,6 @@ pub struct TurnLook {
     pub splash: Splashes,
     /// What a step throws up at the crest.
     pub step: Bump,
-    pub voice: Voice,
     pub tones: Tones,
     pub needs_you: NeedsYou,
 }
@@ -240,8 +237,6 @@ pub struct Vessel {
     pub give: f64,
     pub most: f64,
     pub least: f64,
-    /// A voice is not a blow: while it listens the walls only tremble.
-    pub listening: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -269,19 +264,6 @@ pub struct Splash {
 pub struct Bump {
     pub height: f64,
     pub width: f64,
-}
-
-/// Each sound lifts the matter at the microphone, and it runs along the bar.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Voice {
-    pub loud: f64,
-    pub ripple_ms: f64,
-    /// The part of a lift that does not ripple.
-    pub steady: f64,
-    /// The color of the voice runs out of the button, and back.
-    pub flood_ms: f64,
-    pub ebb_ms: f64,
 }
 
 /// How long the wave takes to get the color of work, and to lose it.

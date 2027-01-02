@@ -432,9 +432,9 @@ pub fn build_card(ctx: CardRenderCtx<'_>) -> gtk4::Widget {
             let banner = gtk4::Label::builder()
                 .label(&msg)
                 .css_classes(if is_error {
-                    vec!["hc-status-banner", "hc-error"]
+                    vec!["hc-card-text-note", "hc-tone-bad-fg"]
                 } else {
-                    vec!["hc-status-banner"]
+                    vec!["hc-card-text-note"]
                 })
                 .xalign(0.0)
                 .wrap(true)

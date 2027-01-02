@@ -281,16 +281,6 @@ impl Surface {
         self.awake = true;
     }
 
-    /// Holds a place at a height, for a voice that makes waves.
-    pub fn drive(&mut self, x: f64, height: f64) {
-        for i in self.near(x, 24.0) {
-            let part = bell(i as f64 * GAP - x, 10.0);
-            self.height[i] = lerp(self.height[i], height, part);
-            self.speed[i] *= 1.0 - part;
-        }
-        self.awake = true;
-    }
-
     pub fn calm(&mut self) {
         self.height.fill(0.0);
         self.speed.fill(0.0);

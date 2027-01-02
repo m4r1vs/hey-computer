@@ -1,30 +1,26 @@
 //! The composer at the bottom of a conversation: the text, and one button that
-//! always does what fits. With nothing typed it dictates, or stops the work;
-//! with text it sends, queues, or answers. `Enter` does what the button shows.
+//! always does what fits. With text it sends, queues, or answers; with nothing
+//! typed it stops the work. `Enter` does what the button shows.
 //!
 //! The bar is the vessel of the wave, and Computer's face sits behind its edge
 //! ([`WaveBar`]): what the two do says what the conversation is at ([`state`]).
 //!
-//! [`job`] decides what the button does, without a display. Dictation is the work of
-//! `npu-dictate`, which types into the field that has the focus.
+//! [`job`] decides what the button does, without a display.
 
 use std::cell::Cell;
-use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::time::Duration;
 
 use crate::copy;
 use crate::look::bar::{State, Tones};
 use crate::look::face::Look;
-use gtk4::{gio, glib, graphene, prelude::*};
+use gtk4::{glib, graphene, prelude::*};
 
 use super::icons::{Sign, SignIcon};
 use super::markdown_view::clear_box;
 use super::motion::{self, Spring};
-use super::shape::{Blob, COOKIE4, COOKIE9, Form, SOFT_BURST};
+use super::shape::{Blob, Form, SOFT_BURST};
 use super::wave::{Fitting, Pushed, WaveBar};
-
-const DICTATE: &str = "npu-dictate";
 
 /// Of the button.
 const SIZE: i32 = 48;
@@ -37,14 +33,13 @@ const FITTING: Fitting = Fitting {
     radius: 40.0,
     face: 52.0,
     seat: 68.0,
-    button: 40.0,
 };
 
 /// Where a question or the end of an answer stands, seen from the corner of the
 /// bar: in the column above it.
 const ABOVE: Look = Look::At(300.0, -104.0);
 
-/// How far the button turns with each new job.
+/// How far the button turns at least with each new job.
 const JOB_TURN: f64 = std::f64::consts::FRAC_PI_2;
 
 /// It turns on while it stops something, once in nine seconds.
@@ -54,9 +49,6 @@ const TURN: f64 = std::f64::consts::TAU / 9.0 * 0.04;
 /// What the button does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Job {
-    Dictate,
-    /// Ends the dictation.
-    Hear,
     #[default]
     Send,
     Queue,
@@ -73,23 +65,19 @@ pub struct Phase {
     pub asked: bool,
 }
 
-pub fn job(phase: Phase, has_text: bool, can_dictate: bool, hearing: bool) -> Job {
+pub fn job(phase: Phase, has_text: bool) -> Job {
     match (phase.asked, phase.working, has_text) {
-        _ if hearing => Job::Hear,
-        (true, _, true) => Job::Answer,
+        (true, _, _) => Job::Answer,
         (false, true, true) => Job::Queue,
         (false, true, false) => Job::Stop,
-        (false, false, true) => Job::Send,
-        (_, _, false) if can_dictate => Job::Dictate,
-        _ => Job::Send,
+        (false, false, _) => Job::Send,
     }
 }
 
 /// What the wave and the face show. `ended` is how the work ended that was seen
 /// here: [`State::Answer`], [`State::Stopped`], or [`State::Rest`] for none.
-fn state(phase: Phase, has_text: bool, hearing: bool, ended: State) -> State {
+fn state(phase: Phase, has_text: bool, ended: State) -> State {
     match (phase.asked, phase.working, has_text) {
-        _ if hearing => State::Listening,
         (true, _, false) => State::Question,
         (false, true, _) if phase.answering => State::Answering,
         (false, true, _) => State::Thinking,
@@ -99,28 +87,18 @@ fn state(phase: Phase, has_text: bool, hearing: bool, ended: State) -> State {
 }
 
 impl Job {
-    /// The shape, how wide the button is for it, and the sign. In the app an answer
-    /// has its words instead, since what it does is not what the button mostly does.
-    /// The large one of the overlay keeps its width.
-    fn look(self, large: bool) -> (Form, i32, Option<Sign>) {
-        let size = if large { LARGE } else { SIZE };
+    fn look(self) -> (Form, Sign) {
         match self {
-            Self::Dictate if large => (COOKIE9, size, Some(Sign::Mic)),
-            Self::Dictate => (Form::Circle, size, Some(Sign::Mic)),
-            Self::Send => (COOKIE4, size, Some(Sign::Up)),
-            Self::Queue if large => (COOKIE4, size, Some(Sign::Clock)),
-            Self::Queue => (Form::Pill(64.0 / 48.0), 64, Some(Sign::Clock)),
-            Self::Hear | Self::Stop => (SOFT_BURST, size, Some(Sign::Stop)),
-            Self::Answer if large => (COOKIE4, size, Some(Sign::Check)),
-            Self::Answer => (Form::Pill(126.0 / 48.0), 126, None),
+            Self::Send => (Form::Cookie4, Sign::Up),
+            Self::Queue => (Form::Pill, Sign::Clock),
+            Self::Stop => (SOFT_BURST, Sign::Stop),
+            Self::Answer => (Form::Cookie4, Sign::Check),
         }
     }
 
     fn says(self) -> &'static str {
         let words = copy::shared();
         match self {
-            Self::Dictate => &words.composer.dictate,
-            Self::Hear => &words.composer.stop_dictating,
             Self::Send => &words.composer.send,
             Self::Queue => &words.composer.queue,
             Self::Stop => &words.composer.stop,
@@ -130,7 +108,6 @@ impl Job {
 }
 
 struct Motion {
-    wide: Cell<Spring>,
     clear: Cell<Spring>,
     running: Cell<bool>,
 }
@@ -139,10 +116,8 @@ struct Motion {
 #[derive(Clone)]
 pub struct ActButton {
     pub root: gtk4::Button,
-    large: bool,
     blob: Blob,
     sign: SignIcon,
-    words: gtk4::Label,
     job: Rc<Cell<Option<Job>>>,
     angle: Rc<Cell<f64>>,
     turning: Rc<Cell<bool>>,
@@ -151,16 +126,11 @@ pub struct ActButton {
 
 impl ActButton {
     pub fn new(large: bool) -> Self {
-        let (form, size, _) = Job::Dictate.look(large);
-        let blob = Blob::new(form, size, size);
+        let size = if large { LARGE } else { SIZE };
+        let blob = Blob::new(Job::default().look().0, size, size);
         let sign = SignIcon::new(Sign::Up, if large { 30 } else { 24 });
         let layers = gtk4::Overlay::builder().child(&blob).build();
         layers.add_overlay(&sign);
-        let words = gtk4::Label::builder()
-            .label(&copy::shared().turn.send_answer)
-            .visible(false)
-            .build();
-        layers.add_overlay(&words);
         let root = gtk4::Button::builder()
             .child(&layers)
             .focusable(false)
@@ -171,15 +141,12 @@ impl ActButton {
             .build();
         let button = Self {
             root,
-            large,
             blob,
             sign,
-            words,
             job: Rc::default(),
             angle: Rc::default(),
             turning: Rc::default(),
             motion: Rc::new(Motion {
-                wide: Cell::new(Spring::new(f64::from(size), motion::FAST)),
                 clear: Cell::new(Spring::new(1.0, motion::EFFECTS)),
                 running: Cell::new(false),
             }),
@@ -209,7 +176,7 @@ impl ActButton {
     }
 
     fn turns(&self) -> bool {
-        self.blob.is_mapped() && matches!(self.job.get(), Some(Job::Hear | Job::Stop))
+        self.blob.is_mapped() && self.job.get() == Some(Job::Stop)
     }
 
     /// What it did the last time it was shown.
@@ -223,41 +190,41 @@ impl ActButton {
         if before == Some(job) {
             return;
         }
-        let (form, wide, sign) = job.look(self.large);
-        set_css_flag(&self.root, "hc-dictates", job == Job::Dictate);
+        let (form, sign) = job.look();
+        set_css_flag(&self.root, "hc-stops", job == Job::Stop);
         self.root.set_tooltip_text(Some(job.says()));
         self.root
             .update_property(&[gtk4::accessible::Property::Label(job.says())]);
-        self.angle.set(self.angle.get() + JOB_TURN);
+        self.angle.set(upright(form, self.angle.get() + JOB_TURN));
         self.blob.become_form(form, self.angle.get());
         self.turn_on();
-        let (mut width, mut clear) = (self.motion.wide.get(), self.motion.clear.get());
-        width.go(f64::from(wide));
-        if before.is_some_and(|before| before.look(self.large).2 != sign) {
+        self.sign.set_sign(sign);
+        let mut clear = self.motion.clear.get();
+        if before.is_some() {
             clear.jump(0.0);
             clear.go(1.0);
         }
-        if let Some(sign) = sign {
-            self.sign.set_sign(sign);
-        }
-        self.sign.set_visible(sign.is_some());
-        self.words.set_visible(sign.is_none());
-        self.motion.wide.set(width);
         self.motion.clear.set(clear);
-        let (sign, words) = (self.sign.clone(), self.words.clone());
-        let motion = Rc::clone(&self.motion);
-        motion::animate(&self.root, &self.motion.running, move |root, dt| {
-            let (mut width, mut clear) = (motion.wide.get(), motion.clear.get());
-            let moving = width.step(dt) | clear.step(dt);
-            motion.wide.set(width);
+        let (sign, motion) = (self.sign.clone(), Rc::clone(&self.motion));
+        motion::animate(&self.root, &self.motion.running, move |_, dt| {
+            let mut clear = motion.clear.get();
+            let moving = clear.step(dt);
             motion.clear.set(clear);
-            root.set_width_request(width.value.round() as i32);
             sign.set_opacity(clear.value.clamp(0.0, 1.0));
-            words.set_opacity(clear.value.clamp(0.0, 1.0));
             motion.running.set(moving);
             moving
         });
     }
+}
+
+/// The first angle from `at` on at which a shape stands as it is meant to. The pill
+/// leans to the other side after a quarter.
+fn upright(form: Form, at: f64) -> f64 {
+    let step = match form {
+        Form::Pill => std::f64::consts::PI,
+        _ => std::f64::consts::FRAC_PI_2,
+    };
+    (at / step - 1e-6).ceil() * step
 }
 
 #[derive(Clone)]
@@ -266,8 +233,6 @@ pub struct ComposerCallbacks {
     pub on_stop: Rc<dyn Fn()>,
     pub on_cycle_profile: Rc<dyn Fn()>,
     pub on_clear_card_changes: Rc<dyn Fn()>,
-    /// Dictation did not start, with what the program said.
-    pub on_dictation_failed: Rc<dyn Fn(String)>,
 }
 
 #[derive(Clone)]
@@ -283,11 +248,7 @@ pub struct ComposerWidgets {
     wave: WaveBar,
     button: ActButton,
     phase: Rc<Cell<Phase>>,
-    /// The program for it is there.
-    can_dictate: bool,
-    hearing: Rc<Cell<bool>>,
     ended: Rc<Cell<State>>,
-    on_dictation_failed: Rc<dyn Fn(String)>,
     has_profile: Rc<Cell<bool>>,
 }
 
@@ -359,7 +320,7 @@ impl ComposerWidgets {
         let chips = gtk4::Revealer::builder()
             .child(&profile)
             .transition_type(gtk4::RevealerTransitionType::SlideRight)
-            .transition_duration(200)
+            .transition_duration(motion::sped_up(200))
             .valign(gtk4::Align::End)
             .build();
         bar.append(&chips);
@@ -422,10 +383,7 @@ impl ComposerWidgets {
             wave,
             button,
             phase: Rc::default(),
-            can_dictate: on_path(DICTATE),
-            hearing: Rc::default(),
             ended: Rc::new(Cell::new(State::Rest)),
-            on_dictation_failed: callbacks.on_dictation_failed,
             has_profile: Rc::default(),
         };
         composer.paint();
@@ -460,7 +418,6 @@ impl ComposerWidgets {
                 .button
                 .root
                 .connect_clicked(move |_| match c.job() {
-                    Job::Dictate | Job::Hear => c.toggle_dictation(),
                     Job::Stop => stop(),
                     Job::Send | Job::Queue | Job::Answer => send(),
                 });
@@ -530,12 +487,7 @@ impl ComposerWidgets {
     }
 
     fn job(&self) -> Job {
-        job(
-            self.phase.get(),
-            !self.text().trim().is_empty(),
-            self.can_dictate,
-            self.hearing.get(),
-        )
+        job(self.phase.get(), !self.text().trim().is_empty())
     }
 
     fn paint(&self) {
@@ -543,9 +495,7 @@ impl ComposerWidgets {
         let (job, phase) = (self.job(), self.phase.get());
         let empty = self.text_view.buffer().char_count() == 0;
         self.placeholder.set_visible(empty);
-        self.placeholder.set_label(if job == Job::Hear {
-            &words.composer.listening
-        } else if phase.asked {
+        self.placeholder.set_label(if phase.asked {
             &words.turn.answer_hint
         } else if phase.working {
             &words.ask.queue_placeholder
@@ -558,52 +508,12 @@ impl ComposerWidgets {
         if !blank || phase.working {
             self.ended.set(State::Rest);
         }
-        let state = state(phase, !blank, self.hearing.get(), self.ended.get());
-        self.wave.set_state(state);
-        // The grey of a hint is too weak on the darker wave
-        let is_dark = matches!(state, State::Thinking | State::Answering | State::Listening);
-        set_css_flag(&self.placeholder, "hc-on-wave", is_dark);
+        self.wave.set_state(state(phase, !blank, self.ended.get()));
     }
 
     fn show_chips(&self) {
         let shown = self.text_view.has_focus() || self.has_profile.get();
         self.chips.set_reveal_child(shown);
-    }
-
-    /// Starts `npu-dictate`, or ends it. It has no way to say on its own that it
-    /// is done, so it is asked for as long as it listens.
-    fn toggle_dictation(&self) {
-        self.focus_end();
-        let ends = self.hearing.get();
-        self.hearing.set(!ends);
-        self.paint();
-        let c = self.clone();
-        glib::spawn_future_local(async move {
-            let started = gio::spawn_blocking(|| dictate(&["toggle"])).await;
-            let failure = match started {
-                Ok(Ok(_)) => None,
-                Ok(Err(said)) => Some(said),
-                Err(_) => Some(String::new()),
-            };
-            if let Some(said) = failure {
-                c.hearing.set(false);
-                c.paint();
-                (c.on_dictation_failed)(said);
-                return;
-            }
-            // The first look may be too early
-            let mut idle = 0;
-            while !ends && c.hearing.get() && idle < 2 {
-                glib::timeout_future(Duration::from_millis(400)).await;
-                let state = gio::spawn_blocking(|| dictate(&["status"])).await;
-                let listens = matches!(&state, Ok(Ok(said)) if said.contains("recording"));
-                idle = if listens { 0 } else { idle + 1 };
-            }
-            if !ends {
-                c.hearing.set(false);
-                c.paint();
-            }
-        });
     }
 
     /// For what changes while an answer grows.
@@ -654,31 +564,6 @@ pub fn look_at_caret(text: &gtk4::TextView, wave: &WaveBar) {
     let at = text.compute_point(wave, &graphene::Point::new(x as f32, y as f32));
     let at = at.map(|at| Look::At(f64::from(at.x()), f64::from(at.y())));
     wave.look_at(State::Typing, at);
-}
-
-fn on_path(program: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|dir| {
-            dir.join(program)
-                .metadata()
-                .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
-        })
-    })
-}
-
-/// Runs the program, and returns what it said, or the last line of its complaint.
-fn dictate(args: &[&str]) -> Result<String, String> {
-    let done = Command::new(DICTATE)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|err| err.to_string())?;
-    if done.status.success() {
-        return Ok(String::from_utf8_lossy(&done.stdout).trim().to_string());
-    }
-    let said = String::from_utf8_lossy(&done.stderr);
-    Err(said.trim().lines().last().unwrap_or_default().to_string())
 }
 
 /// Parse an optional leading slash profile command (`/fast`, `/deep`, `/d`, or
@@ -746,14 +631,13 @@ mod tests {
     #[test]
     fn the_button_does_what_fits() {
         for (phase, empty, typed) in [
-            (REST, Job::Dictate, Job::Send),
+            (REST, Job::Send, Job::Send),
             (WORK, Job::Stop, Job::Queue),
             (WORDS, Job::Stop, Job::Queue),
-            (ASKED, Job::Dictate, Job::Answer),
+            (ASKED, Job::Answer, Job::Answer),
         ] {
-            assert_eq!(job(phase, false, true, false), empty, "{phase:?}");
-            assert_eq!(job(phase, true, true, false), typed, "{phase:?}");
-            assert_eq!(job(phase, true, true, true), Job::Hear, "{phase:?}");
+            assert_eq!(job(phase, false), empty, "{phase:?}");
+            assert_eq!(job(phase, true), typed, "{phase:?}");
         }
     }
 
@@ -766,16 +650,8 @@ mod tests {
             (WORDS, State::Rest, State::Answering, State::Answering),
             (ASKED, State::Rest, State::Question, State::Typing),
         ] {
-            assert_eq!(state(phase, false, false, ended), empty, "{phase:?}");
-            assert_eq!(state(phase, true, false, ended), typed, "{phase:?}");
-            assert_eq!(state(phase, true, true, ended), State::Listening);
-        }
-    }
-
-    #[test]
-    fn without_the_program_nothing_offers_to_dictate() {
-        for (phase, empty) in [(REST, Job::Send), (ASKED, Job::Send), (WORK, Job::Stop)] {
-            assert_eq!(job(phase, false, false, false), empty, "{phase:?}");
+            assert_eq!(state(phase, false, ended), empty, "{phase:?}");
+            assert_eq!(state(phase, true, ended), typed, "{phase:?}");
         }
     }
 

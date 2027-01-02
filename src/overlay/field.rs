@@ -8,11 +8,12 @@ use wayland_shell_daemon::theme::SCOPE;
 
 use super::stage::{FACE, ROUND, SEAT, SIZES};
 use crate::copy;
+use crate::look::motion::sped_up;
 use crate::viewer::composer::ActButton;
 use crate::viewer::wave::{Fitting, WaveBar};
 
 /// How long a line rolls.
-const ROLL_MS: u32 = 300;
+const ROLL_MS: u32 = sped_up(300);
 
 #[derive(Clone)]
 pub struct Field {
@@ -32,7 +33,6 @@ impl Field {
                 radius: ROUND,
                 face: FACE,
                 seat: SEAT,
-                button: ROUND,
             },
             7,
         );

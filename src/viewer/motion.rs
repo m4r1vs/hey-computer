@@ -8,6 +8,7 @@
 use std::cell::Cell;
 
 use crate::look::motion::Kind;
+pub use crate::look::motion::{SPEED, sped_up};
 use gtk4::{glib, prelude::*};
 
 /// Material 3, expressive: small things, larger ones, and fades, which never
@@ -69,6 +70,7 @@ impl Spring {
     /// The exact solution, so that a late frame does not change the curve.
     /// Says whether it still moves.
     pub fn step(&mut self, dt: f64) -> bool {
+        let dt = dt * SPEED;
         let (d, v) = self.kind.step(self.value - self.target, self.speed, dt);
         if d.abs() < 0.001 && v.abs() < 0.01 {
             self.jump(self.target);

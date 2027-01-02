@@ -29,8 +29,6 @@ const BROW_DOWN: f64 = 55.0;
 const BROW_RAISE: f64 = 50.0;
 const BROW_RAISE_TURN: f64 = 7.0;
 const BROW_LOWER_TURN: f64 = 5.0;
-/// It grows by so much with the loudest voice.
-const VOICE_GROWS: f64 = 0.07;
 
 /// As far from its middle it can be touched.
 const TOUCH: f64 = 0.5;
@@ -147,7 +145,6 @@ pub struct Face {
     place: [f64; 3],
 
     mood: Mood,
-    level: f64,
     idle: Idle,
     attention: Option<Look>,
     finger: Option<Point>,
@@ -174,7 +171,6 @@ pub struct Face {
     open: Spring,
     tilt: Spring,
     press: Spring,
-    loud: Spring,
     way: Spring,
     blink: Tween,
     blinking: BlinkStep,
@@ -201,7 +197,6 @@ impl Face {
             reduced,
             place: [0.0, 0.0, 1.0],
             mood: Mood::Calm,
-            level: 0.0,
             idle,
             attention: None,
             finger: None,
@@ -226,7 +221,6 @@ impl Face {
             open: Spring::new([1.0], springs.quick, 0.002),
             tilt: Spring::new([0.0], springs.lean, 0.02),
             press: Spring::new([0.0], springs.quick, 0.002),
-            loud: Spring::new([0.0], springs.quick, 0.002),
             way: Spring::new([1.0], springs.mood, 0.002),
             blink: Tween::new([1.0], standard),
             blinking: BlinkStep::Open,
@@ -263,12 +257,6 @@ impl Face {
         } else if was != mood {
             self.wake();
         }
-        self.aim();
-    }
-
-    /// How loud the voice is, from 0 to 1. Only some moods show it.
-    pub fn set_level(&mut self, level: f64) {
-        self.level = level.clamp(0.0, 1.0);
         self.aim();
     }
 
@@ -554,8 +542,6 @@ impl Face {
         self.open.go([look.open], reduced);
         self.tilt.go([look.tilt], reduced);
         self.press.go([f64::from(u8::from(self.pressed))], reduced);
-        let level = if look.voice > 0.0 { self.level } else { 0.0 };
-        self.loud.go([level], reduced);
         self.pupils.go(point, reduced);
         self.brows.go(point, reduced);
         self.lean.go(point, reduced);
@@ -572,7 +558,6 @@ impl Face {
         each(&mut self.open);
         each(&mut self.tilt);
         each(&mut self.press);
-        each(&mut self.loud);
         each(&mut self.way);
         each(&mut self.blink);
         if let Some([body, eyes]) = &mut self.colors {
@@ -581,9 +566,8 @@ impl Face {
         }
     }
 
-    /// Whether a spring moves, apart from two that do not need every frame: the
-    /// change of the shape that it does by itself is slow, and a voice moves it
-    /// by a pixel or two.
+    /// Whether a spring moves, apart from one that does not need every frame: the
+    /// change of the shape that it does by itself is slow.
     fn hurries(&self) -> bool {
         let drifts = self.way.kind == data::face().springs.drift;
         self.pupils.moving()
@@ -626,7 +610,7 @@ impl Face {
         let wait = self.next_due().map_or(Pace::Never, Pace::After);
         if self.hurries() {
             Pace::EveryFrame
-        } else if self.turns() || self.way.moving() || self.loud.moving() {
+        } else if self.turns() || self.way.moving() {
             Pace::OFTEN.or(wait)
         } else {
             wait
@@ -635,7 +619,7 @@ impl Face {
 
     /// The seconds in which nothing but its clock runs.
     pub(super) fn quiet_for(&self) -> Option<f64> {
-        let moves = self.hurries() || self.way.moving() || self.loud.moving() || self.turns();
+        let moves = self.hurries() || self.way.moving() || self.turns();
         (!moves).then(|| self.next_due().unwrap_or(f64::INFINITY))
     }
 
@@ -711,12 +695,11 @@ impl Face {
 
     /// How it looks now, where `m` puts a face that is 1 wide around 0, 0.
     pub fn draw(&self, m: Affine) -> Drawn {
-        let scale = 1.0 + VOICE_GROWS * self.loud.now();
         let [x, y] = self.press_point;
         let pushed = [x, y - PRESS_BELOW];
         let by = -PRESS_AWAY * self.press.now() / pushed[0].hypot(pushed[1]).max(0.01);
         let [lean_x, lean_y] = direction(self.lean.all(), LEAN_EASE);
-        let m = m.scale(scale, scale).shift(pushed[0] * by, pushed[1] * by);
+        let m = m.shift(pushed[0] * by, pushed[1] * by);
         Drawn {
             body: self.body(
                 m.shift(lean_x * LEAN_BODY, lean_y * LEAN_BODY),
@@ -775,12 +758,6 @@ impl Face {
         let wide = (self.open.now() * self.blink.now()).clamp(0.05, 1.1);
         let [brow_x, brow_y] = direction(self.brows.all(), LOOK_EASE);
         let pupils = self.pupils.all();
-        // What is left of a voice when the mood has changed already is that of
-        // somebody who listened
-        let voice = match mood(self.shown_mood()).voice {
-            voice if voice > 0.0 => voice,
-            _ => mood(Mood::Listening).voice,
-        };
         let mut path = Path::default();
         for (eye, shape) in [&glyph.left_brow, &glyph.right_brow]
             .into_iter()
@@ -791,7 +768,7 @@ impl Face {
             let raised = (brow_x * outwards).max(0.0);
             let turned =
                 raised * BROW_RAISE_TURN - brow_y.max(0.0) * BROW_LOWER_TURN - self.frown.now();
-            let lift = self.lifts.all()[eye] + voice * self.loud.now();
+            let lift = self.lifts.all()[eye];
             let brow = m
                 .shift(
                     brow_x * BROW_SIDEWAYS,

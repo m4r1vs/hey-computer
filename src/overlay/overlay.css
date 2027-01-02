@@ -11,19 +11,17 @@ window.hc-ask-window { background: transparent; }
 .hc-ask .hc-step { font-size: 20px; font-weight: 500; color: var(--on-primary-container); font-feature-settings: "tnum"; }
 .hc-ask-hint { font-size: 15px; font-weight: 500; color: alpha(var(--on-primary-container), 0.75); }
 
-/* On this bar the color of the app's microphone would not be seen */
-.hc-ask-window .hc-act.hc-dictates blob { color: var(--primary); }
-.hc-ask-window .hc-act.hc-dictates sign { color: var(--on-primary); }
-
-/* Of the whole window in the app, of a panel here */
-.hc-column.hc-ask-answer { padding: 20px 28px; }
+/* The text goes on to the edge of the panel, and its end can be scrolled clear of the face, which looks
+   over the field, and of the buttons */
+window.hc-ask-window .panel { padding-bottom: 0; }
+.hc-column.hc-ask-answer { padding: 20px 28px 52px 28px; }
 .hc-ask-answer .hc-turn-card { margin-bottom: 0; }
 .hc-ask-answer .hc-turn-card + .hc-turn-card { margin-top: 24px; }
-.hc-ask-answer .hc-question-card { margin: 0 -28px -20px -28px; }
+.hc-ask-answer .hc-question-card { margin: 0 -28px; }
 .hc-ask-answer .hc-question-card:first-child { margin-top: -20px; }
-.hc-ask-foot { padding: 6px 12px 0 0; }
+.hc-ask-foot { margin: 0 12px 12px 0; }
 /* As the shell has them, but they are buttons */
-.hc-ask-foot .chip { min-height: 0; padding: 2px 4px 2px 10px; border: none; border-radius: 10px; box-shadow: none; transition: border-radius 200ms; }
+.hc-ask-foot .chip { min-height: 0; padding: 2px 4px 2px 10px; border: none; border-radius: 10px; box-shadow: none; transition: border-radius calc(200ms / var(--hc-speed)); }
 .hc-ask-foot .chip:hover { background: var(--surface-container-highest); }
 .hc-ask-foot .chip:active { border-radius: 6px; }
 

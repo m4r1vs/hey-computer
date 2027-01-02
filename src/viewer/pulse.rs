@@ -39,12 +39,6 @@ pub fn change<W: Lives, T>(widget: &W, change: impl FnOnce(&W) -> T) -> T {
     out
 }
 
-/// Whether the next picture is on its way already.
-pub fn is_planned<W: Lives>(widget: &W) -> bool {
-    let pulse = widget.pulse();
-    pulse.timer.borrow().is_some() || pulse.frames.borrow().is_some()
-}
-
 /// For `map`.
 pub fn start<W: Lives>(widget: &W) {
     let pulse = widget.pulse();

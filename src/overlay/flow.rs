@@ -9,8 +9,6 @@
 //! - **Spoken words go where the user looks** ([`Destination`]): a question is answered, the app's
 //!   window with the focus goes on, and everything else is new. The places are asked when the key goes
 //!   down, because the field takes the focus away.
-//! - **The button is a key of the field, and so is Space below an answer while the field is empty.** What is
-//!   said with them is for the conversation here, like what is typed.
 //! - **Who speaks gets a spoken answer.** It is read from the stream, so the stream stays until the end.
 
 use std::cell::{Cell, RefCell};
@@ -33,7 +31,8 @@ use super::sounds::{Sound, Sounds};
 use super::stage::{Moment, Parts, Stage, role};
 use crate::config::Config;
 use crate::copy;
-use crate::look::bar::{Phase as FacePhase, State, Tones};
+use crate::look::bar::{State, Tones};
+use crate::look::motion::sped_up;
 use crate::menus::context::{self, Context, Places};
 use crate::menus::daemon::Daemon;
 use crate::menus::settings::Settings;
@@ -57,11 +56,9 @@ use crate::viewer_core::voice::{Destination, Failure, HoldEvent, Place, Verdict,
 /// A shorter press is a tap.
 const TAP: Duration = Duration::from_millis(300);
 /// A short word is seen for so long.
-const WORD_MS: u64 = 1600;
+const WORD_MS: u32 = 1600;
 /// How long a question waits for the files that it is about.
 const PATIENCE: Duration = Duration::from_secs(2);
-/// The answer never waits longer for the face.
-const FACE_MS: u64 = 420;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum At {
@@ -84,8 +81,6 @@ enum At {
 struct Listening {
     from: At,
     draft: String,
-    /// It began in the field, with Space or the button, and not with the key that works everywhere.
-    here: bool,
 }
 
 /// What was typed while an answer came. It is asked already, and its own answer is next.
@@ -128,14 +123,8 @@ pub struct Flow {
     news: UnboundedSender<News>,
 
     at: Cell<At>,
-    /// Somebody listens to the key, so the microphone can be used.
-    hears: Cell<bool>,
     hold: Cell<u64>,
     pressed: Cell<Instant>,
-    /// The next hold is one that began in the field.
-    here: Cell<bool>,
-    /// Space is down, and a hold began with it.
-    space: Cell<bool>,
     listening: RefCell<Option<Listening>>,
     /// The words that came while the key was down.
     heard: Cell<bool>,
@@ -156,8 +145,6 @@ pub struct Flow {
     began: Cell<Instant>,
     clock: RefCell<Option<glib::SourceId>>,
     step: RefCell<String>,
-    /// The answer waits for the face.
-    opens: Cell<bool>,
     tier: Cell<usize>,
     /// The size of what is typed changes without a glide.
     colors: Cell<u64>,
@@ -217,11 +204,8 @@ impl Flow {
             pictures: Arc::default(),
             news,
             at: Cell::new(At::Away),
-            hears: Cell::new(false),
             hold: Cell::new(0),
             pressed: Cell::new(Instant::now()),
-            here: Cell::new(false),
-            space: Cell::new(false),
             listening: RefCell::default(),
             heard: Cell::new(false),
             app: RefCell::default(),
@@ -238,7 +222,6 @@ impl Flow {
             began: Cell::new(Instant::now()),
             clock: RefCell::default(),
             step: RefCell::default(),
-            opens: Cell::new(false),
             tier: Cell::new(0),
             colors: Cell::new(u64::MAX),
         });
@@ -295,11 +278,6 @@ impl Flow {
         self.answer.copy.connect_clicked(move |_| copy());
         let open = with(Self::open_in_app);
         self.answer.open.connect_clicked(move |_| open());
-        self.field.bar.connect_out(with(|flow| {
-            if flow.opens.take() {
-                flow.stage.open_sheet();
-            }
-        }));
         self.field.bar.follow(&self.stage);
         let keys = gtk4::EventControllerKey::new();
         keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
@@ -313,30 +291,18 @@ impl Flow {
                 glib::Propagation::Proceed
             }
         });
-        let weak = Rc::downgrade(self);
-        keys.connect_key_released(move |_, key, _, _| {
-            if let Some(flow) = weak.upgrade()
-                && key == gdk::Key::space
-                && flow.space.take()
-            {
-                feed::press("stop");
-            }
-        });
         self.window.add_controller(keys);
     }
 
     fn hear(self: &Rc<Self>, news: News) {
         match news {
-            News::Feed(Feed::Connected(on)) => {
-                self.hears.set(on);
+            News::Feed(Feed::Lost) => {
                 // Whatever was held is over, and nobody will say so
-                let held = self.at.get() == At::Hold || self.listening.borrow().is_some();
-                if !on && held {
+                if self.at.get() == At::Hold || self.listening.borrow().is_some() {
                     self.throw_away();
-                } else if !on && matches!(self.at.get(), At::Writing | At::Handing) {
+                } else if matches!(self.at.get(), At::Writing | At::Handing) {
                     self.say_and_leave(&copy::shared().voice.failed);
                 }
-                self.paint();
             }
             News::Feed(Feed::Hold(event)) => self.held(event),
             News::App(hold, window) if hold == self.hold.get() => {
@@ -382,6 +348,7 @@ impl Flow {
         let css = build_css(&roles, palette.as_ref(), dark);
         self.css
             .load_from_string(&format!("{css}\n{}", include_str!("overlay.css")));
+        self.field.set_size(self.tier.get());
         self.field.bar.set_tones(Tones::colored(role));
         self.answer.dress(dark);
     }
@@ -415,7 +382,6 @@ impl Flow {
         self.leave_turn();
         self.speaker.stop();
         self.listening.take();
-        self.space.set(false);
         self.tell_caller(false);
         self.subject.take();
         self.context.take();
@@ -430,7 +396,6 @@ impl Flow {
 
     fn leave_turn(&self) {
         self.round.set(self.round.get() + 1);
-        self.opens.set(false);
         let waiting = self
             .waiting
             .take()
@@ -464,10 +429,6 @@ impl Flow {
         }
         match event.what {
             What::Open => self.sounds.play(Sound::Listen),
-            What::Level { level } => {
-                self.stage.hear(level);
-                self.field.bar.hear(level);
-            }
             What::Words { finished, live } => {
                 self.heard
                     .set(!(finished.trim().is_empty() && live.trim().is_empty()));
@@ -498,7 +459,6 @@ impl Flow {
         if matches!(self.at.get(), At::Writing | At::Handing) {
             return;
         }
-        let here = self.here.take();
         self.hold.set(id);
         self.pressed.set(Instant::now());
         self.heard.set(false);
@@ -518,7 +478,6 @@ impl Flow {
             self.listening.replace(Some(Listening {
                 from: at,
                 draft: self.field.typed(),
-                here,
             }));
             self.field.set_text("");
             self.stage.show_words("", "");
@@ -532,7 +491,7 @@ impl Flow {
         self.stage.let_go();
         if let Some(listening) = self.listening.take() {
             // As the key of every menu, a tap puts it away
-            if self.pressed.get().elapsed() < TAP && !listening.here {
+            if self.pressed.get().elapsed() < TAP {
                 self.close();
             } else {
                 self.listened_in_vain(listening);
@@ -564,27 +523,9 @@ impl Flow {
         })
     }
 
-    fn is_held_here(&self) -> bool {
-        let listening = self.listening.borrow();
-        self.here.get() || listening.as_ref().is_some_and(|it| it.here)
-    }
-
-    fn hold_here(self: &Rc<Self>) {
-        self.here.set(true);
-        feed::press("hold");
-        // It may be refused, and then no hold begins
-        let weak = Rc::downgrade(self);
-        glib::timeout_add_local_once(Duration::from_secs(1), move || {
-            if let Some(flow) = weak.upgrade() {
-                flow.here.set(false);
-            }
-        });
-    }
-
     fn goes(&self) -> Destination {
         let app = self.app.borrow();
-        let window = app.as_ref().filter(|_| !self.is_held_here());
-        Destination::of(self.place(), window.map(|window| window.place))
+        Destination::of(self.place(), app.as_ref().map(|window| window.place))
     }
 
     fn spoken(self: &Rc<Self>) {
@@ -621,7 +562,7 @@ impl Flow {
     }
 
     fn written(self: &Rc<Self>, text: &str) {
-        let (goes, goes_on) = (self.goes(), self.is_held_here());
+        let goes = self.goes();
         let listening = self.listening.take();
         if text.is_empty() {
             match listening {
@@ -655,7 +596,7 @@ impl Flow {
         let (flow, text) = (Rc::clone(self), text.to_string());
         let (round, later) = (self.round.get(), Rc::clone(self));
         self.stage.when(Moment::Seated, move || {
-            later.stage.after(140, move || {
+            later.stage.after(sped_up(140), move || {
                 if flow.round.get() != round {
                     return;
                 }
@@ -663,7 +604,7 @@ impl Flow {
                     Destination::Answer { conversation, .. } => {
                         flow.reply(conversation, text, true);
                     }
-                    _ => flow.ask(text, InputSource::Voice, None, goes_on),
+                    _ => flow.ask(text, InputSource::Voice, None, false),
                 }
             });
         });
@@ -899,9 +840,8 @@ impl Flow {
             self.field.hint.set_text(&hint);
         }
         let can_send = has_text || (at == At::Open && subject.default.is_some());
-        let job = job(phase, can_send, self.hears.get(), listens);
-        let needs_text = matches!(job, Job::Send | Job::Queue | Job::Answer);
-        self.field.button.show(job, can_send || !needs_text);
+        let job = job(phase, can_send);
+        self.field.button.show(job, can_send || job == Job::Stop);
     }
 
     fn typed(self: &Rc<Self>) {
@@ -946,22 +886,12 @@ impl Flow {
 
     fn key(self: &Rc<Self>, key: gdk::Key, alt: bool) -> bool {
         match key {
-            gdk::Key::Escape if self.listening.borrow().is_some() => feed::press("cancel"),
+            gdk::Key::Escape if self.listening.borrow().is_some() => feed::cancel(),
             gdk::Key::Escape => self.close(),
             gdk::Key::c if alt => self.copy(),
             gdk::Key::o if alt => self.open_in_app(),
             gdk::Key::_1 if alt => return self.answer_yes_no(true),
             gdk::Key::_2 if alt => return self.answer_yes_no(false),
-            // The keyboard repeats a key that is held
-            gdk::Key::space if self.space.get() => {}
-            gdk::Key::space
-                if self.at.get() == At::Reading
-                    && self.field.text.has_focus()
-                    && self.field.button.job() == Some(Job::Dictate) =>
-            {
-                self.space.set(true);
-                self.hold_here();
-            }
             _ => return false,
         }
         true
@@ -1003,11 +933,8 @@ impl Flow {
 
     fn press(self: &Rc<Self>) {
         match self.field.button.job() {
-            Some(Job::Dictate) => self.hold_here(),
-            Some(Job::Hear) => feed::press("stop"),
             Some(Job::Stop) => self.stop(),
-            Some(Job::Send | Job::Queue | Job::Answer) => self.enter(),
-            None => {}
+            _ => self.enter(),
         }
     }
 
@@ -1428,8 +1355,7 @@ impl Flow {
         if sent.is_some() {
             self.take_words_back(sent);
         }
-        // It often has just begun to dive
-        self.rise(1200);
+        self.stage.open_sheet();
     }
 
     // ---- The answer ----------------------------------------------------------
@@ -1520,25 +1446,9 @@ impl Flow {
 
     /// The answer, as soon as there is something to read.
     fn show_answer(self: &Rc<Self>) {
-        if self.answer.has_text() && !self.stage.has_sheet() && !self.opens.get() {
-            self.rise(FACE_MS);
-        }
-    }
-
-    /// The panel rises under the face, which comes out of the wave first, but waits for it no longer
-    /// than `patience`.
-    fn rise(self: &Rc<Self>, patience: u64) {
-        if self.field.bar.phase() == FacePhase::Seat {
+        if self.answer.has_text() && !self.stage.has_sheet() {
             self.stage.open_sheet();
-            return;
         }
-        self.opens.set(true);
-        let flow = Rc::clone(self);
-        self.stage.after(patience, move || {
-            if flow.opens.take() {
-                flow.stage.open_sheet();
-            }
-        });
     }
 
     fn draw(self: &Rc<Self>) {
